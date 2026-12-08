@@ -1,0 +1,216 @@
+import io
+import json
+from pathlib import Path
+from typing import Any, Dict, Optional
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, UploadFile
+from fastapi.responses import StreamingResponse
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.api.deps import get_optional_current_user
+from src.core.credits import refresh_user_credits_if_needed
+from src.correction.pdf_generator import (
+    generate_diagnostic_pdf,
+    generate_parent_report_pdf,
+    generate_student_progress_pdf,
+)
+from src.correction.pdf.diagnostic_report import generate_audit_appendix_pdf
+from src.correction.reports_service import (
+    REPORTS_DIR,
+    delete_submission_report,
+    get_report_with_access_check,
+    list_user_reports,
+    normalize_report_for_pdf,
+)
+from src.correction.submission_grader import grade_submission_pipeline
+from src.db.connection import get_db
+from src.db.models import StudentSubmission, User
+
+router = APIRouter(prefix="/corrections", tags=["corrections"])
+
+
+@router.get("/reports")
+async def list_reports(
+    all: bool = False,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Lists saved student diagnostic reports from Neon DB (pass all=true for full system admin view)."""
+    return await list_user_reports(current_user=current_user, db=db, include_all=all)
+
+
+@router.get("/reports/nour-eitta")
+async def get_nour_eitta_report():
+    """Returns the calibrated evaluation report for candidate Nour Eitta."""
+    report_file = REPORTS_DIR / "Nour_Eitta_S1_Report.json"
+    if not report_file.exists():
+        report_file = Path(
+            "c:/Users/Owner/.vscode/programs/Corrector/AutoIGCSECorrector/data/reports/Nour_Eitta_S1_Report.json"
+        )
+    if not report_file.exists():
+        raise HTTPException(status_code=404, detail="Nour Eitta report not found.")
+    with open(report_file, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+@router.get("/reports/{report_id}")
+async def get_report_by_id(
+    report_id: str,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Fetches a specific diagnostic report by ID from Neon DB or disk with privacy/role enforcement."""
+    return await get_report_with_access_check(report_id=report_id, current_user=current_user, db=db)
+
+
+@router.get("/reports/{report_id}/pdf")
+async def get_report_pdf(report_id: str, db: AsyncSession = Depends(get_db)):
+    """Generates and downloads a styled PDF diagnostic report card for a student submission."""
+    try:
+        report_data = await get_report_with_access_check(report_id=report_id, current_user=None, db=db)
+    except Exception:
+        raise HTTPException(status_code=404, detail=f"Report {report_id} not found for PDF export.")
+
+    normalized = normalize_report_for_pdf(report_data, include_parts=True)
+    try:
+        pdf_bytes = generate_diagnostic_pdf(normalized)
+        student_slug = normalized.get("student_name", "Student").replace(" ", "_")
+        filename = f"MarkWise_{student_slug}_Diagnostic_Report.pdf"
+        return StreamingResponse(
+            io.BytesIO(pdf_bytes),
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f"attachment; filename={filename}",
+                "Content-Length": str(len(pdf_bytes)),
+            },
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to generate PDF: {str(e)}")
+
+
+@router.post("/reports/audit-appendix-pdf")
+async def post_audit_appendix_pdf(payload: Dict[str, Any] = Body(...)):
+    """Generates the ReportLab Detailed Senior Examiner Audit & Pedagogical Insights appendix PDF."""
+    report_data = payload.get("report") if isinstance(payload, dict) and "report" in payload else payload
+    if not isinstance(report_data, dict):
+        raise HTTPException(status_code=400, detail="Invalid report payload.")
+    normalized = normalize_report_for_pdf(report_data, include_parts=True)
+    try:
+        pdf_bytes = generate_audit_appendix_pdf(normalized)
+        return StreamingResponse(
+            io.BytesIO(pdf_bytes),
+            media_type="application/pdf",
+            headers={"Content-Length": str(len(pdf_bytes))},
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to generate audit appendix PDF: {str(e)}")
+
+
+@router.get("/reports/{report_id}/parent-pdf")
+async def get_parent_report_pdf(report_id: str, db: AsyncSession = Depends(get_db)):
+    """Generates and downloads a simplified, jargon-free 1-page Parent Report PDF for an exam/paper."""
+    sub_row = None
+    try:
+        res = await db.execute(select(StudentSubmission).where(StudentSubmission.id == report_id))
+        sub_row = res.scalars().first()
+    except Exception:
+        sub_row = None
+
+    if sub_row and sub_row.report_data:
+        report_data = dict(sub_row.report_data)
+        if sub_row.teacher_score_override is not None:
+            report_data["total_marks_awarded"] = sub_row.teacher_score_override
+            report_data["percentage"] = sub_row.percentage
+            report_data["grade"] = sub_row.grade
+    else:
+        try:
+            report_data = await get_report_with_access_check(report_id=report_id, current_user=None, db=db)
+        except Exception:
+            raise HTTPException(status_code=404, detail=f"Report {report_id} not found for Parent PDF export.")
+
+    normalized = normalize_report_for_pdf(report_data, include_parts=False)
+    try:
+        teacher_fb = (sub_row.teacher_feedback if sub_row else "") or ""
+        pdf_bytes = generate_parent_report_pdf(normalized, teacher_feedback=teacher_fb)
+        student_slug = normalized.get("student_name", "Student").replace(" ", "_")
+        filename = f"MarkWise_{student_slug}_Parent_Report.pdf"
+        return StreamingResponse(
+            io.BytesIO(pdf_bytes),
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f"attachment; filename={filename}",
+                "Content-Length": str(len(pdf_bytes)),
+            },
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to generate Parent PDF: {str(e)}")
+
+
+@router.post("/student-progress-pdf")
+async def export_student_progress_pdf(payload: dict):
+    """Generates an overall Student Progress & Mistake Bank PDF summary."""
+    try:
+        pdf_bytes = generate_student_progress_pdf(payload)
+        slug = str(payload.get("student_name", "Student")).replace(" ", "_")
+        filename = f"MarkWise_{slug}_Progress_Summary.pdf"
+        return StreamingResponse(
+            io.BytesIO(pdf_bytes),
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f"attachment; filename={filename}",
+                "Content-Length": str(len(pdf_bytes)),
+            },
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to generate Student Progress PDF: {str(e)}")
+
+
+@router.delete("/reports/{report_id}")
+async def delete_report(report_id: str):
+    """Deletes a student submission report from Neon DB and disk."""
+    return await delete_submission_report(report_id)
+
+
+@router.post("/grade-submission")
+async def grade_submission(
+    file: UploadFile = File(...),
+    student_name: str = Form("Candidate #1"),
+    paper_code: str = Form("WST01"),
+    paper_id: Optional[str] = Form(None),
+    paper_title: Optional[str] = Form(None),
+    candidate_number: Optional[str] = Form("1042"),
+    question_number: Optional[int] = Form(None),
+    persist: bool = Form(True),
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Grades an uploaded student answer sheet against official Edexcel mark scheme."""
+    if current_user:
+        if refresh_user_credits_if_needed(current_user):
+            await db.commit()
+            await db.refresh(current_user)
+
+        if current_user.credits <= 0:
+            raise HTTPException(
+                status_code=402,
+                detail="You have used all 10 free daily credits. Your credits refresh automatically every 24 hours at midnight.",
+            )
+        student_name = current_user.full_name or student_name
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Empty file uploaded")
+
+    return await grade_submission_pipeline(
+        content=content,
+        filename=(file.filename or "").lower(),
+        student_name=student_name,
+        paper_code=paper_code,
+        paper_id=paper_id,
+        paper_title=paper_title,
+        candidate_number=candidate_number,
+        question_number=question_number,
+        persist=persist,
+        current_user=current_user,
+        db=db,
+    )

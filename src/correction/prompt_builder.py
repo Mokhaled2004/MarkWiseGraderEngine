@@ -1,0 +1,291 @@
+import json
+from typing import Any, Dict, List, Optional, Tuple
+
+from src.config import settings
+
+
+def build_indexer_prompt() -> str:
+    """Prompt for AI Visual Indexer to map PDF pages to question numbers."""
+    return """You are an Examination Script Page Indexer for Pearson Edexcel IAL Statistics S1.
+Carefully inspect each page image and identify:
+1. Which Question number (e.g. 1, 2, 3, 4, 5, 6, 7...) is printed or written on this page.
+2. Whether this page has student handwritten work.
+
+Return STRICT JSON adhering to this schema:
+{
+  "pages": [
+    {
+      "page_number": 1,
+      "detected_question": 1,
+      "has_work": true,
+      "summary": "Question 1 working"
+    }
+  ]
+}
+If a page has no question (e.g. cover page or formula sheet), set detected_question to null.
+"""
+
+
+_DEFAULT_EDEXCEL_RULES = (
+    "- General Marking Guidance: Positive marking — reward valid work shown; award full marks if deserved, 0 if not worthy of credit.\n"
+    "- Mark Types: M = Method (knowing and attempting a valid method); A = Accuracy (ONLY awarded if relevant M marks are earned: M0 -> A0); "
+    "B = Unconditional accuracy (independent of M marks). Never subdivide marks (integers only).\n"
+    "- Abbreviations: ft (√) = follow through; cao = correct answer only (ALL A marks are cao unless marked A1 ft / is_follow_through=true); "
+    "cso = correct solution only (NO errors anywhere in that part); isw = ignore subsequent wrong working after a correct answer; "
+    "awrt = answers which round to (3sf unless stated); oe = or equivalent; dep = dependent on preceding mark; indep = independent; "
+    "* = printed answer ('Show that': every intermediate step must be explicitly shown).\n"
+    "- Multiple Attempts & Crossing Out: If all but one attempt is crossed out, mark the attempt NOT crossed out. "
+    "If all attempts are crossed out or none are crossed out, mark all attempts and score the HIGHEST single attempt. "
+    "Crossed-out work should be marked UNLESS replaced by an alternative response.\n"
+    "- Misreads: For a misread that does not alter the character of the question or materially simplify it, deduct 2 from any A or B marks gained in that part (affecting subsequent A marks as A ft, never awarding A marks for manifestly absurd answers)."
+)
+
+
+def _load_concise_rules(sub_code: str) -> str:
+    """Loads subject-specific Edexcel rules concisely, checking both DATA_DIR and repo data/curriculum/rules."""
+    candidate_dirs = [
+        settings.DATA_DIR / "curriculum" / "rules",
+        settings.BASE_DIR.parent / "data" / "curriculum" / "rules",
+    ]
+    rules_path = None
+    for rules_dir in candidate_dirs:
+        p = rules_dir / f"{sub_code}_rules.json"
+        if p.exists():
+            rules_path = p
+            break
+        fallback = rules_dir / "WST01_rules.json"
+        if fallback.exists():
+            rules_path = fallback
+            break
+
+    if not rules_path:
+        return f"\nPEARSON EDEXCEL OFFICIAL MARKING RULES ({sub_code}):\n{_DEFAULT_EDEXCEL_RULES}\n"
+
+    try:
+        with open(rules_path, "r", encoding="utf-8") as rf:
+            r_data = json.load(rf)
+        att_rules = " | ".join(r_data.get("attempt_and_crossing_rules", []))
+        mis_rules = " | ".join(r_data.get("misread_rules", []))
+        isw_rule = r_data.get("isw_rule", "")
+        gen_guidance = " ".join(r_data.get("general_guidance", [])[:4])
+        return (
+            f"\nPEARSON EDEXCEL OFFICIAL MARKING RULES ({sub_code}):\n"
+            f"- General Guidance: {gen_guidance}\n"
+            f"- Mark Types: M = Method; A = Accuracy (strictly requires relevant M mark: M0 -> A0); "
+            f"B = Unconditional accuracy (independent of M marks). Never subdivide marks.\n"
+            f"- Abbreviations: ft (√) = follow-through (ALL A marks are cao unless marked ft / is_follow_through=true); "
+            f"cso = correct solution only (no errors anywhere in part); cao = correct answer only; "
+            f"awrt = rounds to (3sf unless stated); oe = or equivalent; dep = dependent; indep = independent; "
+            f"* = printed answer ('Show that': every intermediate step must be shown).\n"
+            f"- Attempts & crossing-out: {att_rules} Crossed-out work is marked unless replaced.\n"
+            f"- Misreads: {mis_rules}\n"
+            f"- ISW: {isw_rule}\n"
+        )
+    except Exception:
+        return f"\nPEARSON EDEXCEL OFFICIAL MARKING RULES ({sub_code}):\n{_DEFAULT_EDEXCEL_RULES}\n"
+
+
+def build_transcription_prompt(question_data: Dict[str, Any]) -> str:
+    """
+    Pass 1 (Blind Ink Reader): Transcribes ONLY what is literally written in ink,
+    with ZERO access to the mark scheme or target answers to prevent auto-correction bias.
+    """
+    q_info = question_data.get("question", question_data)
+    q_num = q_info.get("question_number", 1)
+    stem = q_info.get("stem_md", "")
+    parts = q_info.get("parts", [])
+    part_prompts = [
+        {"part_label": p["part_label"], "question_text": p.get("text_md", "")}
+        for p in parts
+    ]
+    part_labels = [p["part_label"] for p in parts]
+
+    return f"""You are a precise Mathematical Handwriting Transcriber reading Question #{q_num}.
+DO NOT grade or solve the problem. Your ONLY job is to copy the student's handwritten ink character-by-character.
+
+QUESTION STEM:
+{stem}
+
+PARTS ({json.dumps(part_labels)}):
+{json.dumps(part_prompts, indent=2)}
+
+STRICT TRANSCRIPTION RULES:
+0. NEVER SOLVE THE PRINTED QUESTION YOURSELF: Only transcribe handwritten pen/pencil strokes actually written by the student. If the space for a part contains ONLY printed exam text and NO handwritten work, you MUST output `"final_answer": "Not attempted"` and `"working_lines": []`.
+1. Read EVERY handwritten line from TOP TO BOTTOM without skipping any line. In particular, if a line with stacked fractions (e.g. `(1/2 n)/n × (1/2 n - 1)/(n-1) ...`) appears directly above a simplified line, you MUST transcribe BOTH lines — never skip the first equation line even if it has cancellations or small `x2` / `x8` annotations.
+2. VERBATIM MATH ONLY — NO ENGLISH SUMMARIES: Write the ACTUAL mathematical symbols/equations on EVERY line (e.g. `Line 1: (1/2 n)/n * (1/2 n - 1)/(n-1) * (3/8 n)/(n-2) * (1/8 n)/(n-3) = 3/235`). NEVER paraphrase or collapse lines with prose like `"Setup product of probabilities..."` or `"Line 2-5: Algebraic simplification..."`.
+3. DO NOT DO MENTAL MATH — VISUAL GLYPH SHAPE ONLY: Never compute the previous line's arithmetic to guess the next number (e.g., if `0.59 - 0.36` appears above an S-shaped `0.25`, read the ink shape literally as `0.25` and NEVER "fix" it to `0.23`; if `91.55 / 11.55 = 7.93` appears, read `11.55` literally and NEVER "fix" it to `11.5`).
+   - Watch closely for S-shaped '5' vs '3' (0.25 vs 0.23), '11.55' vs '11.5', '455.57' vs '445.57', '1280n' vs '128n', and leading zeros ('0.00297' vs '0.000297').
+   - Copy handwritten words/numbers literally as written.
+4. If a part has no handwritten work, set "final_answer": "Not attempted" and "working_lines": [].
+5. If work is crossed out, note "[CROSSED OUT: ...]" separately from non-crossed-out work.
+
+OUTPUT STRICT JSON ONLY:
+{{
+  "question_number": {q_num},
+  "parts_transcription": [
+    {{
+      "part_label": "(a)",
+      "final_answer": "exact final answer written in ink, or 'Not attempted'",
+      "working_lines": ["Line 1: ...", "Line 2: ..."]
+    }}
+  ]
+}}
+"""
+
+
+def build_marking_messages(
+    question_data: Dict[str, Any],
+    locked_transcription: Optional[List[Dict[str, Any]]] = None,
+    arithmetic_warnings: Optional[List[str]] = None,
+    disputed_readings: Optional[Dict[str, List[str]]] = None,
+    images_attached: bool = True,
+) -> Tuple[str, str]:
+    """
+    Returns (system_prompt, user_prompt) with strict XML boundaries:
+    - system_prompt holds the Examiner role, <mark_scheme>, Edexcel rules, and JSON schema.
+    - user_prompt holds <question_stem>, <student_submission>, and alerts/disputes.
+    This prevents the model from mistaking the mark scheme for the student's work.
+    """
+    q_info = question_data.get("question", question_data)
+    q_num = q_info.get("question_number", 1)
+    q_total = q_info.get("total_marks", 0)
+    chapter = q_info.get("chapter_title", "General")
+    stem = q_info.get("stem_md", "")
+    parts = q_info.get("parts", [])
+
+    sub_code = (question_data.get("paper", {}).get("subject_code") or "WST01").upper()
+    concise_rules = _load_concise_rules(sub_code)
+
+    rubric_payload = [
+        {
+            "part_label": p["part_label"],
+            "marks_available": p["marks"],
+            "command_word": p.get("command_word", ""),
+            "text_md": p["text_md"],
+            "target_answer": p.get("target_answer", ""),
+            "accepted_forms": p.get("accepted_forms", []),
+            "tolerance": p.get("tolerance", "exact"),
+            "mark_scheme": p.get("mark_scheme", []),
+        }
+        for p in parts
+    ]
+    part_labels = [p["part_label"] for p in parts]
+
+    system_prompt = f"""You are a Senior Pearson Edexcel Mathematics Examiner grading Question #{q_num} ({q_total} marks, {chapter}).
+
+AUTHORITY BOUNDARY (CRITICAL — NEVER VIOLATE):
+- Everything inside <mark_scheme> is the OFFICIAL ANSWER KEY you grade against — it is NEVER the student's work.
+- Everything inside <student_submission> (and any attached student page images) is the CANDIDATE'S ATTEMPT.
+- NEVER copy `target_answer` or mark scheme steps into `student_answer_detected` or `working_summary`.
+- If a part in <student_submission> is `"Not attempted"` or has no handwritten work, you MUST award 0 marks (`"awarded": false` for all mark points) and set `"student_answer_detected": "Not attempted"`.
+
+REQUIRED PART LABELS (OUTPUT ONE ENTRY PER LABEL IN THIS EXACT ORDER — NEVER MERGE OR RENAME SUB-PARTS):
+{json.dumps(part_labels)}
+
+<mark_scheme>
+{json.dumps(rubric_payload, indent=2)}
+</mark_scheme>
+{concise_rules}
+CRITICAL RULES (READ CAREFULLY):
+1. VERBATIM INK FIRST — NEVER AUTO-CORRECT THE STUDENT:
+   - Read EVERY handwritten digit, fraction, and line from TOP TO BOTTOM without skipping any line (especially the FIRST equation line, even if it has cancellations, small superscripts, or multiplier annotations like x2 / x8 written beside terms).
+   - ARITHMETIC CONSISTENCY CHECK ON INK: Whenever you transcribe a calculation like `A ÷ B = C` (or `×`, `+`, `-`), mentally recompute `A ÷ B`. If your transcribed numbers do not match `C` (e.g. `91.55 ÷ 11.5 = 7.96 != 7.93`), RE-READ the ink of the divisor/numerator carefully (e.g. `11.55` vs `11.5`, `455.57` vs `445.57`, `0.25` vs `0.23`) instead of auto-correcting to the mark-scheme number.
+   - Watch closely for S-shaped handwritten '5' vs '3' (e.g. 0.25 vs 0.23), single-digit slips (455.57 vs 445.57), and divisors (11.5 vs 11.55).
+   - Transcribe ONLY what is literally written in ink (including margins/continuation pages) using clean mathematical notation (never output OCR noise like "0.2S/5"). NEVER invent intermediate equations or proportions (e.g. `30/144 = x/112.5`) from diagram labels if those equations do not appear in `working_lines` or literally on the page. Never invent conclusions (e.g. do NOT write "therefore 46 cars" if only "45.8" is written) and never copy target_answer if the student wrote a different number.
+   - If a part is blank, set "student_answer_detected": "Not attempted", "working_summary": "No handwritten work shown.", "examiner_feedback": "Not attempted — no handwritten work shown.", and all mark points "awarded": false.
+
+2. STRICT RUBRIC & GUIDANCE ENFORCEMENT:
+   - Follow every mark point's "guidance" note literally.
+   - "Show that": final answer is printed on the paper; all intermediate steps/products must be shown and the derived final value must match exactly (455.57 != 445.57 scores 0).
+   - "must be an integer": if guidance requires an integer (e.g. 45 or 46) and the student stopped at a decimal like 45.8, award earned M marks ONLY and set A1 "awarded": false.
+   - Multiple M1 marks & step blame (CRITICAL): First transcribe the student's working LINE BY LINE in `working_summary` (e.g., `Line 1: ... | Line 2: ...`). For multi-line algebra, find the FIRST line that differs algebraically from the line immediately above it, and name THAT exact line and transformation error (e.g., `Line 2 simplified (1/2 n - 1)*2 as (n - 1) instead of (n - 2)`). If your own feedback/reason states that the initial equation/setup is correct, you MUST set ALL setup M1 marks to `awarded: true` before marking later `dM1`/`A1` as `false`. FORBID claiming the student wrote or expanded an expression (such as `(n-1)(n-3)`) that does NOT appear in their actual lines, and NEVER blame later consistent lines for an earlier line's slip. NEVER let a Line 2+ slip retroactively forfeit an M1/B1 earned on Line 1.
+   - Dependency & Tolerance: M0 -> A0; cso/A* requires all preceding M marks; match 'accepted_forms' when tolerance is 'awrt' or 'oe'.
+   - Specific, concise examiner_feedback (1–2 sentences, addressed to the student as "you"): MUST match the awarded marks and pinpoint (a) what you literally wrote, (b) the EXACT mistake/omission on that line (NEVER vague phrases like "algebraic error in simplification" or "likely slip", and NEVER write "Not attempted" if ANY handwritten line exists), and (c) the exact expected value/step from the mark scheme.
+   - Detailed per-mark `reason` (CRITICAL): For EVERY entry in `mark_points_awarded`, output ONE entry per official `mark_scheme` item in exact order. Address the student ("you"), cite the exact `Line N` from `working_summary`, state what valid method/value was shown (if earned) OR the exact missing/wrong step AND the expected value/formula from `<mark_scheme>` (if lost). For `ft` marks state which earlier result was followed through; for `cso`/`A1*` state that complete correct working was required.
+
+OUTPUT STRICT JSON ONLY:
+{{
+  "question_number": {q_num},
+  "detected_work": true,
+  "student_marks_awarded": number,
+  "total_marks_available": {q_total},
+  "parts_grading": [
+    {{
+      "part_label": "(a)",
+      "marks_awarded": number,
+      "marks_available": number,
+      "student_answer_detected": "exact final answer seen in ink, or 'Not attempted'",
+      "working_summary": "Line-by-line factual transcription of handwritten steps shown (e.g. 'Line 1: ... | Line 2: ...'), or 'No handwritten work shown.'",
+      "mark_points_awarded": [
+        {{
+          "code": "B1",
+          "awarded": true,
+          "reason": "Exact reason for this mark citing 'Line N' and student vs expected value (e.g. 'You standardised using (508 - 502)/3 on Line 1.' or 'Expected 1 - 2 x 0.0228 = 0.9544; you subtracted P(Z < -2) giving 0.')"
+        }}
+      ],
+      "examiner_feedback": "1-2 concise sentences strictly consistent with the awarded marks, using student vs expected values.",
+      "is_correct": true
+    }}
+  ],
+  "question_feedback": "Senior examiner diagnostic remark citing specific part(s) and exact slip(s).",
+  "strengths": ["Q{q_num}(part): concise strength"],
+  "common_pitfalls_observed": ["Q{q_num}(part): exact slip where marks were lost (empty [] if full marks)"]
+}}"""
+
+    user_sections = [
+        f"Grade ONLY the candidate's attempt inside <student_submission> for Question #{q_num}.\n",
+        f"<question_stem>\n{stem}\n</question_stem>",
+    ]
+    if locked_transcription:
+        if images_attached:
+            source_rule = (
+                "Trust the transcribed DIGITS as the candidate's literal ink — NEVER silently alter a number "
+                "(e.g. do NOT change 0.25 to 0.23 or 11.55 to 11.5) to match target_answer. "
+                "Use the attached page images ONLY to resolve alerts/disputes, assess drawn work (diagrams/graphs/tables), "
+                "and restore any skipped equation line."
+            )
+        else:
+            source_rule = (
+                "NO PAGE IMAGES ARE ATTACHED. Grade strictly from <student_submission>: never assume work that is not listed, "
+                "never alter any transcribed number, and award 0 for any part marked 'Not attempted'."
+            )
+        user_sections.append(
+            f"<student_submission>\n{json.dumps(locked_transcription, indent=2, ensure_ascii=False)}\n</student_submission>\n"
+            f"INSTRUCTIONS FOR THIS SUBMISSION: {source_rule}"
+        )
+    else:
+        user_sections.append(
+            "<student_submission>\nRead the attached student page image(s) directly. If a part is blank, mark it 'Not attempted' with 0 marks.\n</student_submission>"
+        )
+
+    if arithmetic_warnings:
+        user_sections.append(
+            "ARITHMETIC CONSISTENCY ALERTS (RE-CHECK INK ON IMAGE FOR THESE LINES ONLY):\n"
+            + "\n".join(f"- {w}" for w in arithmetic_warnings)
+        )
+    if disputed_readings:
+        user_sections.append(
+            "DISPUTED HANDWRITING (independent reads disagreed — inspect the image and use the reading the ink supports; "
+            "if still ambiguous, apply benefit of doubt per Edexcel 'bod' and say so in examiner_feedback):\n"
+            + "\n".join(f"- Part {lbl}: readings {json.dumps(vals, ensure_ascii=False)}" for lbl, vals in disputed_readings.items())
+        )
+
+    return system_prompt, "\n\n".join(user_sections)
+
+
+def build_marking_prompt(
+    question_data: Dict[str, Any],
+    locked_transcription: Optional[List[Dict[str, Any]]] = None,
+    arithmetic_warnings: Optional[List[str]] = None,
+    disputed_readings: Optional[Dict[str, List[str]]] = None,
+    images_attached: bool = True,
+) -> str:
+    """Single-string wrapper around build_marking_messages for legacy callers."""
+    sys_p, usr_p = build_marking_messages(
+        question_data,
+        locked_transcription=locked_transcription,
+        arithmetic_warnings=arithmetic_warnings,
+        disputed_readings=disputed_readings,
+        images_attached=images_attached,
+    )
+    return f"{sys_p}\n\n{usr_p}"

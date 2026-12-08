@@ -1,0 +1,384 @@
+import re
+from typing import Any, Dict, List, Optional
+
+
+def check_transcription_arithmetic(parts_transcription: List[Dict[str, Any]]) -> List[str]:
+    """
+    Scans blind-transcribed working lines for `A op B = C` or `\\frac{A}{B} = C`
+    statements (normalizing Unicode minus/approx/parentheses) and flags any
+    arithmetic discrepancy so Pass 2 re-inspects the ink instead of inventing errors.
+    """
+    warnings: List[str] = []
+    expr_re = re.compile(
+        r"(-?\d+(?:\.\d+)?)\s*(÷|/|×|\*|\+|-)\s*(-?\d+(?:\.\d+)?)\s*=\s*(-?\d+(?:\.\d+)?)"
+    )
+    frac_re = re.compile(
+        r"\\frac\{(-?\d+(?:\.\d+)?)\}\{(-?\d+(?:\.\d+)?)\}\s*=\s*(-?\d+(?:\.\d+)?)"
+    )
+
+    def _check(label: str, raw: str, a: float, op: str, b: float, stated: float) -> None:
+        if op in ("÷", "/"):
+            if abs(b) < 1e-12:
+                return
+            computed = a / b
+        elif op in ("×", "*"):
+            computed = a * b
+        elif op == "+":
+            computed = a + b
+        else:
+            computed = a - b
+        tol = max(abs(stated) * 0.0025, 0.011)
+        if abs(computed - stated) > tol:
+            warnings.append(
+                f"Part {label}: '{raw}' computes to {computed:.4g}, not {stated}. "
+                f"Re-inspect the handwritten ink of {a} and {b} on the page image (e.g. 11.55 vs 11.5, 0.25 vs 0.23) "
+                f"and report the ACTUAL handwritten divisor/value in working_summary."
+            )
+
+    for part in parts_transcription:
+        label = part.get("part_label", "")
+        lines = part.get("working_lines") or []
+        for line in lines:
+            norm = (
+                str(line)
+                .replace("−", "-")
+                .replace("–", "-")
+                .replace("≈", "=")
+                .replace("(", "")
+                .replace(")", "")
+            )
+            for m in expr_re.finditer(norm):
+                try:
+                    _check(label, m.group(0), float(m.group(1)), m.group(2), float(m.group(3)), float(m.group(4)))
+                except ValueError:
+                    continue
+            for fm in frac_re.finditer(norm):
+                try:
+                    _check(label, fm.group(0), float(fm.group(1)), "/", float(fm.group(2)), float(fm.group(3)))
+                except ValueError:
+                    continue
+    return warnings
+
+
+_VISUAL_KEYWORDS = (
+    "diagram", "tree", "histogram", "graph", "sketch", "draw", "plot", "box plot",
+    "venn", "label", "shade", "complete the table", "scatter", "stem and leaf", "cumulative frequency",
+)
+
+_BLANK_PHRASE_RE = re.compile(
+    r"\b(not\s+attempted|no\s+handwritten\s+work|no\s+answer\s+attempted|did\s+not\s+attempt|unattempted)\b",
+    re.IGNORECASE,
+)
+
+
+def _mark_weight(code: str) -> int:
+    """Extracts integer mark weight from an Edexcel code (e.g. M2 -> 2, B3 -> 3, dM1 -> 1, A1* -> 1)."""
+    m = re.search(r"(\d+)", str(code or ""))
+    if m:
+        val = int(m.group(1))
+        return max(1, val) if val > 0 else 0
+    return 1
+
+
+def _matches_awrt(student_str: str, target_str: str) -> bool:
+    """Deterministic numeric check for Edexcel `awrt` (answers which round to target)."""
+    sm = re.fullmatch(r"[-+]?\d+(?:\.\d+)?", student_str.strip())
+    tm = re.fullmatch(r"[-+]?\d+(?:\.\d+)?", target_str.strip())
+    if not sm or not tm:
+        return False
+    try:
+        s_val = float(student_str)
+        t_val = float(target_str)
+    except ValueError:
+        return False
+    if "." in target_str:
+        dp = len(target_str.split(".", 1)[1])
+        # Standard half-up / Python round check within half-ULP tolerance
+        half_step = 0.5 * (10 ** (-dp))
+        return abs(s_val - t_val) <= half_step + 1e-9
+    return abs(s_val - t_val) <= 0.5 + 1e-9
+
+
+def audit_and_enforce_rubric(
+    eval_result: Dict[str, Any],
+    question_data: Dict[str, Any],
+    locked_transcription: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Server-side deterministic validation:
+    1. Aligns mark_points_awarded 1-to-1 with official mark_scheme codes in exact order.
+    2. Zeroes out unattempted or blank parts programmatically (with full visual-part exemption).
+    3. Enforces integer-required, Show-that, awrt rounding, dM1, M -> A, and cso/A1* rules.
+    4. Sums mark weights (M2=2, B2=2, etc.) and clamps to marks_available.
+    5. Scrubs mark-vs-feedback contradictions (e.g. marks > 0 with 'Not attempted' text).
+    """
+    parts_grading = eval_result.get("parts_grading", [])
+    q_info = question_data.get("question", question_data)
+    official_parts = {p.get("part_label"): p for p in q_info.get("parts", [])}
+    locked_by_label = {
+        str(t.get("part_label", "")): t
+        for t in (locked_transcription or [])
+        if isinstance(t, dict)
+    }
+    original_llm_total = eval_result.get("student_marks_awarded")
+
+    total_q_awarded = 0
+    any_part_overridden = False
+
+    for part_eval in parts_grading:
+        label = part_eval.get("part_label", "")
+        official_p = official_parts.get(label, {})
+        marks_avail = official_p.get("marks", part_eval.get("marks_available", 1))
+        part_eval["marks_available"] = marks_avail
+
+        ans_detected = str(part_eval.get("student_answer_detected", "")).strip().lower()
+        working_sum = str(part_eval.get("working_summary", "")).strip().lower()
+        mark_points = part_eval.get("mark_points_awarded") or []
+        ms_items_official = official_p.get("mark_scheme") or []
+        # 1-to-1 alignment with official mark_scheme so codes are never dropped or renamed
+        if ms_items_official:
+            aligned_points: List[Dict[str, Any]] = []
+            for idx_off, off_m in enumerate(ms_items_official):
+                off_code = str(off_m.get("code") or "M1").strip()
+                if idx_off < len(mark_points) and isinstance(mark_points[idx_off], dict):
+                    mp_in = mark_points[idx_off]
+                    aligned_points.append(
+                        {
+                            "code": off_code,
+                            "awarded": bool(mp_in.get("awarded", False)),
+                            "reason": str(mp_in.get("reason") or ("Awarded." if mp_in.get("awarded") else "Not awarded.")).strip(),
+                        }
+                    )
+                else:
+                    aligned_points.append(
+                        {
+                            "code": off_code,
+                            "awarded": False,
+                            "reason": "Not awarded.",
+                        }
+                    )
+            mark_points = aligned_points
+            part_eval["mark_points_awarded"] = mark_points
+
+        # Programmatic Blank / Unattempted Enforcement:
+        # 1) If Stage 1 blind OCR explicitly saw NO work for this part (and it isn't a non-text diagram), force 0 marks
+        #    so Stage 2 can never hallucinate the mark scheme as the student's solution.
+        # 2) Never zero out a part where Stage 1 transcribed real work.
+        _blank_tokens = {"not attempted", "none", "blank", "n/a", "no work", "no work shown", "unattempted", ""}
+        locked_part = locked_by_label.get(label)
+        locked_ans = str((locked_part or {}).get("final_answer", "")).strip().lower()
+        locked_lines = (locked_part or {}).get("working_lines") or []
+        has_locked_work = bool(locked_part) and (
+            (locked_ans not in _blank_tokens) or bool(locked_lines)
+        )
+        locked_says_blank = (locked_part is not None) and (not has_locked_work)
+        part_text_full = f"{official_p.get('text_md', '')} {official_p.get('command_word', '')}".lower()
+        is_visual_part = any(kw in part_text_full for kw in _VISUAL_KEYWORDS)
+
+        is_unattempted = (locked_says_blank and not is_visual_part) or (
+            not has_locked_work
+            and (
+                ans_detected in _blank_tokens
+                or "not attempted" in working_sum
+                or "no handwritten work shown" in working_sum
+            )
+        )
+
+        if is_unattempted:
+            for mp in mark_points:
+                mp["awarded"] = False
+                mp["reason"] = "No handwritten work shown by student for this part."
+            part_eval["student_answer_detected"] = "Not attempted"
+            part_eval["working_summary"] = "No handwritten work shown."
+            part_eval["marks_awarded"] = 0
+            part_eval["is_correct"] = False
+            part_eval["examiner_feedback"] = "Not attempted — no handwritten work shown."
+            continue
+
+        # Track marks overridden by deterministic checks so feedback always stays consistent
+        overridden_reasons = []
+
+        # Universal Integer-Required Guard (from mark_scheme guidance across all papers)
+        requires_integer = any(
+            "must be an integer" in str(m.get("guidance", "")).lower()
+            or "whole number" in str(m.get("guidance", "")).lower()
+            for m in ms_items_official
+        )
+        if requires_integer:
+            import re as _re_int
+            dec_match = _re_int.search(r"\b\d+\.\d+\b", ans_detected)
+            # Only forfeit if no trailing standalone integer (e.g. "45.8" without "-> 46")
+            if dec_match and not _re_int.search(r"(?:^|[^\d.])\d+\s*(?:cars|students|people|items|bags)?\s*$", ans_detected):
+                val_f = float(dec_match.group(0))
+                if not val_f.is_integer():
+                    for mp in mark_points:
+                        c_up = mp.get("code", "").upper()
+                        if (c_up.startswith("A") or c_up.startswith("B")) and mp.get("awarded", False):
+                            mp["awarded"] = False
+                            reason_msg = f"{c_up} forfeited: mark scheme requires an integer, but candidate wrote '{dec_match.group(0)}'."
+                            mp["reason"] = reason_msg
+                            overridden_reasons.append(reason_msg)
+
+        # Universal "Show that" Intermediate-Steps Guard:
+        # Stating the printed target value on its own without showing intermediate arithmetic/algebra scores M0.
+        is_show_that = (official_p.get("command_word") == "Show that") or any(
+            "*" in str(m.get("code", "")) for m in ms_items_official
+        )
+        if is_show_that:
+            op_count = len(re.findall(r"[+\-*×÷/^²]|\\frac", working_sum))
+            if op_count < 2 and len(re.sub(r"\s+", "", working_sum)) < 25:
+                for mp in mark_points:
+                    c_up = mp.get("code", "").upper()
+                    if c_up.startswith("M") and mp.get("awarded", False):
+                        mp["awarded"] = False
+                        reason_msg = f"{c_up} forfeited: 'Show that' requires intermediate working steps, not just stating the value."
+                        mp["reason"] = reason_msg
+                        overridden_reasons.append(reason_msg)
+                        break
+
+        # Universal Show-That / Exact Target Guard (applies across all papers)
+        if (official_p.get("command_word") == "Show that" or official_p.get("tolerance") == "exact") and official_p.get("target_answer"):
+            tgt_raw = str(official_p.get("target_answer") or "").strip().lower()
+            accepted_raw = [str(a).strip().lower() for a in (official_p.get("accepted_forms") or [])]
+            valid_targets = {tgt_raw, *accepted_raw} - {""}
+            import re as _re
+            num_match = _re.fullmatch(r"[-+]?\d+(?:\.\d+)?", ans_detected)
+            if num_match and ans_detected not in valid_targets:
+                for idx_mp, mp in enumerate(mark_points):
+                    c_up = mp.get("code", "").upper()
+                    off_mp = ms_items_official[idx_mp] if idx_mp < len(ms_items_official) else {}
+                    is_ft = "FT" in c_up or bool(off_mp.get("is_follow_through"))
+                    if (c_up.startswith("A") or c_up.startswith("B")) and not is_ft and mp.get("awarded", False):
+                        mp["awarded"] = False
+                        reason_msg = f"{c_up} forfeited: transcribed answer '{ans_detected}' does not match exact target '{tgt_raw}'."
+                        mp["reason"] = reason_msg
+                        overridden_reasons.append(reason_msg)
+
+        # Deterministic awrt / rounding guard: if mark scheme allows awrt and student's numeric answer
+        # rounds cleanly to target_answer (e.g. 8.985 for awrt 8.99), do not allow a false rounding penalty.
+        tol_mode = str(official_p.get("tolerance") or "").strip().lower()
+        tgt_val_str = str(official_p.get("target_answer") or "").strip()
+        is_awrt_part = tol_mode == "awrt" or any(
+            "awrt" in str(m.get("guidance", "")).lower() for m in ms_items_official
+        )
+        if is_awrt_part and tgt_val_str and _matches_awrt(ans_detected, tgt_val_str):
+            for idx_mp, mp in enumerate(mark_points):
+                c_up = mp.get("code", "").upper()
+                if (c_up.startswith("A") or c_up.startswith("B")) and not mp.get("awarded", False):
+                    r_low = str(mp.get("reason", "")).lower()
+                    if any(k in r_low for k in ("round", "unrounded", "subtraction", "decimal", "sf", "sig fig")):
+                        mp["awarded"] = True
+                        mp["reason"] = f"Verified numerically: {ans_detected} satisfies awrt {tgt_val_str}."
+
+        # Enforce dM1, M -> A dependency gate, and cso / A1* rules
+        last_m_awarded = True
+        all_m_awarded = True
+        seen_any_m = False
+
+        for mp in mark_points:
+            code = mp.get("code", "").upper()
+            is_dep_m = code.startswith("DM") or code.startswith("DDM")
+            if is_dep_m:
+                if seen_any_m and not all_m_awarded and mp.get("awarded", False):
+                    mp["awarded"] = False
+                    reason_msg = f"Dependent method mark {code} forfeited: preceding method mark was not earned."
+                    mp["reason"] = reason_msg
+                    overridden_reasons.append(reason_msg)
+                m_status = mp.get("awarded", False)
+                last_m_awarded = m_status
+                seen_any_m = True
+                if not m_status:
+                    all_m_awarded = False
+            elif code.startswith("M"):
+                m_status = mp.get("awarded", False)
+                last_m_awarded = m_status
+                seen_any_m = True
+                if not m_status:
+                    all_m_awarded = False
+            elif code.startswith("A"):
+                if seen_any_m and not last_m_awarded and mp.get("awarded", False):
+                    mp["awarded"] = False
+                    reason_msg = f"Accuracy mark {code} forfeited: preceding method mark was not earned."
+                    mp["reason"] = reason_msg
+                    overridden_reasons.append(reason_msg)
+                elif (
+                    ("*" in code or "CSO" in code or official_p.get("command_word") == "Show that")
+                    and seen_any_m
+                    and not all_m_awarded
+                    and mp.get("awarded", False)
+                ):
+                    mp["awarded"] = False
+                    reason_msg = f"Accuracy mark {code} forfeited: cso / 'Show that' requires all preceding method marks to be earned."
+                    mp["reason"] = reason_msg
+                    overridden_reasons.append(reason_msg)
+
+        # Count awarded mark points deterministically using real mark weights (M2=2, B2=2, etc.)
+        actual_awarded = int(sum(_mark_weight(mp.get("code", "1")) for mp in mark_points if mp.get("awarded") is True))
+        actual_awarded = min(actual_awarded, int(marks_avail))
+        part_eval["marks_awarded"] = actual_awarded
+        part_eval["is_correct"] = actual_awarded == marks_avail
+
+        # Contradiction Scrubber: if work was attempted or marks > 0, never leave "Not attempted" text
+        if has_locked_work or actual_awarded > 0:
+            if ans_detected in _blank_tokens:
+                restored_ans = str((locked_part or {}).get("final_answer") or "").strip()
+                part_eval["student_answer_detected"] = (
+                    restored_ans if restored_ans and restored_ans.lower() not in _blank_tokens else "Working shown"
+                )
+            if _BLANK_PHRASE_RE.search(working_sum) and locked_lines:
+                part_eval["working_summary"] = " | ".join(str(ln) for ln in locked_lines)
+            for mp in mark_points:
+                if mp.get("awarded") is True and _BLANK_PHRASE_RE.search(str(mp.get("reason", ""))):
+                    mp["reason"] = f"Credit awarded for {mp.get('code', 'mark')} based on shown working."
+
+        if overridden_reasons:
+            any_part_overridden = True
+            part_eval["examiner_feedback"] = " ".join(overridden_reasons)
+        elif (actual_awarded > 0 or has_locked_work) and _BLANK_PHRASE_RE.search(str(part_eval.get("examiner_feedback", ""))):
+            earned_codes = [mp.get("code", "M1") for mp in mark_points if mp.get("awarded")]
+            lost_reasons = [f"{mp.get('code', 'M1')}: {mp.get('reason', '')}" for mp in mark_points if not mp.get("awarded")]
+            if actual_awarded == marks_avail:
+                part_eval["examiner_feedback"] = f"Full marks ({actual_awarded}/{marks_avail}) awarded ({', '.join(earned_codes)})."
+            elif lost_reasons:
+                part_eval["examiner_feedback"] = " ".join(lost_reasons[:2])
+            else:
+                part_eval["examiner_feedback"] = f"Awarded {actual_awarded}/{marks_avail} marks against the official mark scheme."
+        total_q_awarded += actual_awarded
+
+    total_q_avail = int(q_info.get(
+        "total_marks", sum(p.get("marks", 0) for p in q_info.get("parts", []))
+    ))
+    eval_result["student_marks_awarded"] = total_q_awarded
+    eval_result["total_marks_available"] = total_q_avail
+
+    if any_part_overridden or (original_llm_total is not None and total_q_awarded != original_llm_total):
+        eval_result["question_feedback"] = (
+            f"Audited score: {total_q_awarded}/{total_q_avail} marks against the official Pearson Edexcel mark scheme."
+        )
+    return eval_result
+
+
+def calculate_grade(marks: int, total: int = 75) -> Dict[str, str]:
+    """Calculates standard IGCSE/IAL letter grade, title, badge color, and percentage."""
+    pct = round((marks / max(total, 1)) * 100, 1)
+    if pct >= 90:
+        grade, title, badge = "A*", "Distinction / Outstanding", "emerald"
+    elif pct >= 80:
+        grade, title, badge = "A", "Excellent Mastery", "emerald"
+    elif pct >= 70:
+        grade, title, badge = "B", "Strong Performance", "blue"
+    elif pct >= 60:
+        grade, title, badge = "C", "Solid Competence", "blue"
+    elif pct >= 50:
+        grade, title, badge = "D", "Developing", "amber"
+    elif pct >= 40:
+        grade, title, badge = "E", "Pass / Borderline", "amber"
+    else:
+        grade, title, badge = "U", "Needs Focused Practice", "rose"
+
+    return {
+        "grade": grade,
+        "title": title,
+        "badge_color": badge,
+        "percentage": f"{pct}%",
+    }

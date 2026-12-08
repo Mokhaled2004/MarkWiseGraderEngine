@@ -1,0 +1,232 @@
+import asyncio
+import base64
+import json
+import time
+from collections import deque
+from typing import Any, Deque, Dict, List, Optional, Tuple, Union
+import httpx
+from src.config import settings
+from src.correction.json_utils import extract_json_object
+
+GRADER_MODELS = [
+    settings.GEMINI_GRADER_MODEL,
+    "gemini-2.5-flash",
+    "gemini-3-flash-preview",
+]
+
+ESCALATION_MODELS = [
+    settings.GEMINI_ESCALATION_MODEL,
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+]
+
+INDEXER_MODELS = [
+    settings.GEMINI_INDEXER_MODEL,
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+]
+
+
+def _dedupe_models(models: List[str]) -> List[str]:
+    seen = set()
+    out = []
+    for m in models:
+        if m and m not in seen:
+            seen.add(m)
+            out.append(m)
+    return out
+
+
+def _extract_candidate_text(raw_resp: Dict[str, Any]) -> str:
+    """Extracts the final non-thought text part from a Gemini generateContent response."""
+    cand_parts = (
+        raw_resp.get("candidates", [{}])[0]
+        .get("content", {})
+        .get("parts", [])
+    )
+    for part in reversed(cand_parts):
+        if isinstance(part, dict) and "text" in part and not part.get("thought"):
+            return str(part["text"])
+    for part in reversed(cand_parts):
+        if isinstance(part, dict) and "text" in part:
+            return str(part["text"])
+    return ""
+
+# Sliding-window 15 RPM rate limiter for Gemini free tier (15 req / 61s, 500 RPD)
+GEMINI_MAX_RPM = 15
+GEMINI_WINDOW_SEC = 61.0
+_GEMINI_REQ_TIMES: Deque[float] = deque()
+_GEMINI_RPM_LOCK: Optional[asyncio.Lock] = None
+
+
+def _get_rpm_lock() -> asyncio.Lock:
+    global _GEMINI_RPM_LOCK
+    if _GEMINI_RPM_LOCK is None:
+        _GEMINI_RPM_LOCK = asyncio.Lock()
+    return _GEMINI_RPM_LOCK
+
+
+async def _acquire_gemini_rpm_slot(
+    max_rpm: int = GEMINI_MAX_RPM, window_sec: float = GEMINI_WINDOW_SEC
+) -> None:
+    """Paces Gemini requests to <= max_rpm per rolling minute window, waiting cleanly if full."""
+    lock = _get_rpm_lock()
+    while True:
+        wait_for = 0.0
+        async with lock:
+            now = time.monotonic()
+            while _GEMINI_REQ_TIMES and (now - _GEMINI_REQ_TIMES[0]) >= window_sec:
+                _GEMINI_REQ_TIMES.popleft()
+            if len(_GEMINI_REQ_TIMES) < max_rpm:
+                _GEMINI_REQ_TIMES.append(now)
+                return
+            wait_for = window_sec - (now - _GEMINI_REQ_TIMES[0]) + 0.05
+        if wait_for > 0:
+            print(f"[Gemini RateLimiter] {max_rpm} RPM reached — waiting {wait_for:.1f}s for next minute slot...")
+            await asyncio.sleep(wait_for)
+
+
+async def gemini_index_pages(
+    client: httpx.AsyncClient,
+    thumbs: List[bytes],
+    prompt: str,
+) -> Optional[Dict[int, List[int]]]:
+    """Indexes PDF page thumbnails using Google Gemini Vision API."""
+    api_key = getattr(settings, "GEMINI_API_KEY", "")
+    if not api_key or getattr(settings, "DISABLE_GEMINI", False):
+        return None
+
+    parts: List[Dict[str, Any]] = []
+    for i, t in enumerate(thumbs):
+        b64 = base64.b64encode(t).decode("utf-8")
+        parts.append({"text": f"--- PAGE {i+1} ---"})
+        parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64}})
+    parts.append({"text": prompt})
+
+    payload = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {
+            "response_mime_type": "application/json",
+            "temperature": 0.0,
+            "topP": 1.0,
+            "topK": 1,
+        },
+    }
+
+    for model in _dedupe_models(INDEXER_MODELS):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        try:
+            await _acquire_gemini_rpm_slot()
+            resp = await client.post(url, json=payload, headers={"Content-Type": "application/json"})
+            if resp.status_code != 200:
+                continue
+            raw_json = resp.json()
+            text = _extract_candidate_text(raw_json)
+            data = extract_json_object(text)
+            q_to_pages: Dict[int, List[int]] = {q: [] for q in range(1, 8)}
+            for item in data.get("pages", []):
+                q = item.get("detected_question")
+                p = item.get("page_number")
+                if q and isinstance(q, int) and 1 <= q <= 7 and p:
+                    q_to_pages[q].append(p)
+            return q_to_pages
+        except Exception as e:
+            print(f"[Visual Indexer fallback] Model {model} failed: {e}")
+            continue
+    return None
+
+
+async def gemini_grade_vision(
+    client: httpx.AsyncClient,
+    b64_imgs: Union[str, List[str]],
+    prompt: str,
+    mime_type: str = "image/jpeg",
+    temperature: float = 0.0,
+    system_prompt: Optional[str] = None,
+    seed: int = 42,
+    thinking_budget: Optional[int] = None,
+    models_override: Optional[List[str]] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Grades a single question (one or more page images) via Google Gemini Vision API."""
+    api_key = getattr(settings, "GEMINI_API_KEY", "")
+    if not api_key or getattr(settings, "DISABLE_GEMINI", False):
+        return None, None
+
+    img_list = b64_imgs if isinstance(b64_imgs, list) else [b64_imgs]
+    parts: List[Dict[str, Any]] = []
+    for idx, b64_img in enumerate(img_list):
+        if len(img_list) > 1:
+            parts.append({"text": f"--- STUDENT PAGE {idx + 1} ---"})
+        parts.append({"inline_data": {"mime_type": mime_type, "data": b64_img}})
+    parts.append({"text": prompt})
+
+    gen_config: Dict[str, Any] = {
+        "response_mime_type": "application/json",
+        "temperature": temperature,
+        "topP": 1.0,
+        "seed": seed,
+    }
+    if temperature == 0.0:
+        gen_config["topK"] = 1
+    if thinking_budget is not None and thinking_budget >= 0:
+        gen_config["thinkingConfig"] = {"thinkingBudget": int(thinking_budget)}
+
+    payload: Dict[str, Any] = {
+        "contents": [{"parts": parts}],
+        "generationConfig": gen_config,
+    }
+    if system_prompt:
+        payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+
+    model_list = _dedupe_models(models_override or GRADER_MODELS)
+    last_error: Optional[str] = None
+    for model in model_list:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        for attempt in range(1, 4):
+            try:
+                await _acquire_gemini_rpm_slot()
+                resp = await client.post(url, json=payload, headers={"Content-Type": "application/json"})
+                if resp.status_code == 200:
+                    raw_resp = resp.json()
+                    text = _extract_candidate_text(raw_resp)
+                    parsed = extract_json_object(text)
+                    u_meta = raw_resp.get("usageMetadata") or {}
+                    parsed["_token_usage"] = {
+                        "prompt_tokens": int(u_meta.get("promptTokenCount", 0) or 0),
+                        "completion_tokens": int(u_meta.get("candidatesTokenCount", 0) or 0),
+                        "thoughts_tokens": int(u_meta.get("thoughtsTokenCount", 0) or 0),
+                        "total_tokens": int(u_meta.get("totalTokenCount", 0) or 0),
+                        "model": model,
+                    }
+                    return parsed, None
+
+                err_text = resp.text[:200]
+                last_error = f"HTTP {resp.status_code}: {err_text}"
+                print(f"[Gemini retry] Model {model} attempt {attempt}/3 returned HTTP {resp.status_code}: {err_text[:100]}")
+
+                if resp.status_code == 429:
+                    if attempt < 3:
+                        await asyncio.sleep(2.0 * attempt)
+                        continue
+                    print(f"[Model Cascade] Rate/quota limit on {model}. Failing over...")
+                    break
+
+                if resp.status_code == 400 and "thinkingConfig" in err_text and "thinkingConfig" in gen_config:
+                    gen_config.pop("thinkingConfig", None)
+                    continue
+
+                if resp.status_code in (503, 500, 502) and attempt < 3:
+                    await asyncio.sleep(1.0 * attempt)
+                    continue
+                break
+            except (httpx.TimeoutException, httpx.NetworkError) as e:
+                last_error = str(e)
+                print(f"[Gemini retry] Model {model} attempt {attempt}/3 connection issue: {e}.")
+                if attempt < 3:
+                    await asyncio.sleep(1.0 * attempt)
+                    continue
+                break
+            except Exception as e:
+                last_error = str(e)
+                break
+    return None, last_error
