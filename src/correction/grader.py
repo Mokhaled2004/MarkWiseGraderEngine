@@ -356,7 +356,7 @@ async def grade_question_from_image_async(
                     "student_answer_detected": "Not attempted",
                     "working_summary": "No handwritten work shown.",
                     "mark_points_awarded": [
-                        {"code": str(m.get("code") or "M1"), "awarded": False, "reason": "No handwritten work shown."}
+                        {"code": str(m.get("code") or m.get("mark_type") or m.get("mark_code") or "M1"), "awarded": False, "reason": "No handwritten work shown."}
                         for m in (p.get("mark_scheme") or [])
                     ],
                     "examiner_feedback": "Not attempted — no handwritten work shown.",

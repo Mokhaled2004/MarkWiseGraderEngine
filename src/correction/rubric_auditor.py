@@ -139,7 +139,7 @@ def audit_and_enforce_rubric(
         if ms_items_official:
             aligned_points: List[Dict[str, Any]] = []
             for idx_off, off_m in enumerate(ms_items_official):
-                off_code = str(off_m.get("code") or "M1").strip()
+                off_code = str(off_m.get("code") or off_m.get("mark_type") or off_m.get("mark_code") or "M1").strip()
                 if idx_off < len(mark_points) and isinstance(mark_points[idx_off], dict):
                     mp_in = mark_points[idx_off]
                     aligned_points.append(
