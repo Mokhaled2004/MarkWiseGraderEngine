@@ -67,11 +67,13 @@ class Settings(BaseSettings):
     # Set DISABLE_GEMINI=true to test fallback providers directly without waiting on Gemini retries
     DISABLE_GEMINI: bool = os.getenv("DISABLE_GEMINI", "false").lower() == "true"
     # Production Gemini model pinning (prevents cross-provider score drift)
-    GEMINI_INDEXER_MODEL: str = os.getenv("GEMINI_INDEXER_MODEL", "gemini-2.5-flash-lite")
-    GEMINI_OCR_MODEL: str = os.getenv("GEMINI_OCR_MODEL", "gemini-2.5-flash")
-    GEMINI_GRADER_MODEL: str = os.getenv("GEMINI_GRADER_MODEL", "gemini-2.5-flash")
-    GEMINI_ESCALATION_MODEL: str = os.getenv("GEMINI_ESCALATION_MODEL", "gemini-2.5-pro")
+    GEMINI_INDEXER_MODEL: str = os.getenv("GEMINI_INDEXER_MODEL", "gemini-3.5-flash-lite")
+    GEMINI_OCR_MODEL: str = os.getenv("GEMINI_OCR_MODEL", "gemini-3.5-flash-lite")
+    GEMINI_GRADER_MODEL: str = os.getenv("GEMINI_GRADER_MODEL", "gemini-3.5-flash-lite")
+    GEMINI_ESCALATION_MODEL: str = os.getenv("GEMINI_ESCALATION_MODEL", "gemini-3-flash-preview")
     GEMINI_THINKING_BUDGET: int = int(os.getenv("GEMINI_THINKING_BUDGET", "2048"))
+    # Set to 0 to disable client-side RPM throttling on paid tiers
+    GEMINI_MAX_RPM: int = int(os.getenv("GEMINI_MAX_RPM", "150"))
     STRICT_GEMINI_ONLY: bool = os.getenv("STRICT_GEMINI_ONLY", "true").lower() == "true"
     
     # API Settings

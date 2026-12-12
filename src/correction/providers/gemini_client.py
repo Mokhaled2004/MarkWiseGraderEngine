@@ -10,20 +10,17 @@ from src.correction.json_utils import extract_json_object
 
 GRADER_MODELS = [
     settings.GEMINI_GRADER_MODEL,
-    "gemini-2.5-flash",
     "gemini-3-flash-preview",
 ]
 
 ESCALATION_MODELS = [
     settings.GEMINI_ESCALATION_MODEL,
-    "gemini-2.5-pro",
-    "gemini-2.5-flash",
+    settings.GEMINI_GRADER_MODEL,
 ]
 
 INDEXER_MODELS = [
     settings.GEMINI_INDEXER_MODEL,
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-flash",
+    settings.GEMINI_GRADER_MODEL,
 ]
 
 
@@ -52,8 +49,8 @@ def _extract_candidate_text(raw_resp: Dict[str, Any]) -> str:
             return str(part["text"])
     return ""
 
-# Sliding-window 15 RPM rate limiter for Gemini free tier (15 req / 61s, 500 RPD)
-GEMINI_MAX_RPM = 15
+# Sliding-window RPM rate limiter configured via GEMINI_MAX_RPM (0 disables client-side pacing)
+GEMINI_MAX_RPM = int(getattr(settings, "GEMINI_MAX_RPM", 150))
 GEMINI_WINDOW_SEC = 61.0
 _GEMINI_REQ_TIMES: Deque[float] = deque()
 _GEMINI_RPM_LOCK: Optional[asyncio.Lock] = None
@@ -67,9 +64,12 @@ def _get_rpm_lock() -> asyncio.Lock:
 
 
 async def _acquire_gemini_rpm_slot(
-    max_rpm: int = GEMINI_MAX_RPM, window_sec: float = GEMINI_WINDOW_SEC
+    max_rpm: Optional[int] = None, window_sec: float = GEMINI_WINDOW_SEC
 ) -> None:
     """Paces Gemini requests to <= max_rpm per rolling minute window, waiting cleanly if full."""
+    eff_rpm = GEMINI_MAX_RPM if max_rpm is None else max_rpm
+    if eff_rpm <= 0:
+        return
     lock = _get_rpm_lock()
     while True:
         wait_for = 0.0
@@ -77,12 +77,12 @@ async def _acquire_gemini_rpm_slot(
             now = time.monotonic()
             while _GEMINI_REQ_TIMES and (now - _GEMINI_REQ_TIMES[0]) >= window_sec:
                 _GEMINI_REQ_TIMES.popleft()
-            if len(_GEMINI_REQ_TIMES) < max_rpm:
+            if len(_GEMINI_REQ_TIMES) < eff_rpm:
                 _GEMINI_REQ_TIMES.append(now)
                 return
             wait_for = window_sec - (now - _GEMINI_REQ_TIMES[0]) + 0.05
         if wait_for > 0:
-            print(f"[Gemini RateLimiter] {max_rpm} RPM reached — waiting {wait_for:.1f}s for next minute slot...")
+            print(f"[Gemini RateLimiter] {eff_rpm} RPM reached — waiting {wait_for:.1f}s for next minute slot...")
             await asyncio.sleep(wait_for)
 
 
