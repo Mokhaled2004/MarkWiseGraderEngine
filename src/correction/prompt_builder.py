@@ -113,9 +113,7 @@ def _fetch_rules_from_b2(sub_code: str) -> Optional[Dict[str, Any]]:
 
     clean_sub = sub_code.upper().strip()
     candidates = [
-        f"IAL_Mathematics_YMA01/WST01_S1/rules.json" if clean_sub in ("WST01", "S1", "YMA01") else "",
-        f"curriculum/rules/{clean_sub}_rules.json",
-        "curriculum/rules/WST01_rules.json",
+        "IAL_Mathematics_YMA01/WST01_S1/rules.json" if clean_sub in ("WST01", "S1", "YMA01") else "",
     ]
     with httpx.Client(timeout=8.0) as client:
         for key in [c for c in candidates if c]:
@@ -125,10 +123,10 @@ def _fetch_rules_from_b2(sub_code: str) -> Optional[Dict[str, Any]]:
                 if resp.status_code == 200:
                     data = resp.json()
                     if isinstance(data, dict):
-                        print(f"[Rules] Loaded official marking rules from B2: {key}")
+                        print(f"[Rules] Loaded official marking rules from B2 data bucket: {key}")
                         return data
             except Exception as e:
-                print(f"[Rules] B2 fetch skipped for {key}: {e}")
+                print(f"[Rules] B2 fetch failed for {key}: {e}")
     return None
 
 
@@ -157,35 +155,27 @@ def _format_rules_block(sub_code: str, r_data: Dict[str, Any]) -> str:
 
 
 def _load_concise_rules(sub_code: str) -> str:
-    """Loads official Edexcel rules once per subject (local disk -> Backblaze B2 -> fallback) and caches in memory."""
+    """Loads official Edexcel rules once per subject from Backblaze B2 data bucket (cached in memory)."""
     cache_key = (sub_code or "WST01").upper().strip()
     if cache_key in _RULES_CACHE:
         return _RULES_CACHE[cache_key]
-
-    candidate_paths = [
-        settings.DATA_DIR / "IAL_Mathematics_YMA01" / "WST01_S1" / "rules.json",
-        settings.BASE_DIR.parent / "data" / "IAL_Mathematics_YMA01" / "WST01_S1" / "rules.json",
-        settings.DATA_DIR / "curriculum" / "rules" / f"{cache_key}_rules.json",
-        settings.BASE_DIR.parent / "data" / "curriculum" / "rules" / f"{cache_key}_rules.json",
-        settings.DATA_DIR / "curriculum" / "rules" / "WST01_rules.json",
-        settings.BASE_DIR.parent / "data" / "curriculum" / "rules" / "WST01_rules.json",
-    ]
-    for p in candidate_paths:
-        if p.exists():
-            try:
-                with open(p, "r", encoding="utf-8") as rf:
-                    r_data = json.load(rf)
-                formatted = _format_rules_block(cache_key, r_data)
-                _RULES_CACHE[cache_key] = formatted
-                return formatted
-            except Exception:
-                pass
 
     b2_data = _fetch_rules_from_b2(cache_key)
     if b2_data:
         formatted = _format_rules_block(cache_key, b2_data)
         _RULES_CACHE[cache_key] = formatted
         return formatted
+
+    local_path = settings.DATA_DIR / "IAL_Mathematics_YMA01" / "WST01_S1" / "rules.json"
+    if cache_key in ("WST01", "S1", "YMA01") and local_path.exists():
+        try:
+            with open(local_path, "r", encoding="utf-8") as rf:
+                r_data = json.load(rf)
+            formatted = _format_rules_block(cache_key, r_data)
+            _RULES_CACHE[cache_key] = formatted
+            return formatted
+        except Exception:
+            pass
 
     fallback = f"\nPEARSON EDEXCEL OFFICIAL MARKING RULES ({cache_key}):\n{_DEFAULT_EDEXCEL_RULES}\n"
     _RULES_CACHE[cache_key] = fallback
