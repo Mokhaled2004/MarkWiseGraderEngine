@@ -1,5 +1,12 @@
+import datetime
+import hashlib
+import hmac
 import json
+import os
+import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
 
 from src.config import settings
 
@@ -41,48 +48,148 @@ _DEFAULT_EDEXCEL_RULES = (
 )
 
 
-def _load_concise_rules(sub_code: str) -> str:
-    """Loads subject-specific Edexcel rules concisely, checking both DATA_DIR and repo data/curriculum/rules."""
-    candidate_dirs = [
-        settings.DATA_DIR / "curriculum" / "rules",
-        settings.BASE_DIR.parent / "data" / "curriculum" / "rules",
+_RULES_CACHE: Dict[str, str] = {}
+
+
+def _sign_s3_get_headers(
+    endpoint: str, region: str, bucket: str, key_id: str, app_key: str, object_key: str
+) -> Tuple[str, Dict[str, str]]:
+    """Minimal AWS SigV4 signer for Backblaze B2 / S3 GET requests (zero extra deps)."""
+    ep = endpoint.rstrip("/")
+    parsed = urllib.parse.urlparse(ep)
+    host = parsed.netloc
+    encoded_key = "/".join(urllib.parse.quote(seg, safe="-_.~") for seg in object_key.lstrip("/").split("/"))
+    canonical_uri = f"/{urllib.parse.quote(bucket, safe='-_.~')}/{encoded_key}"
+    url = f"{ep}{canonical_uri}"
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = now.strftime("%Y%m%d")
+    empty_hash = hashlib.sha256(b"").hexdigest()
+
+    canonical_headers = f"host:{host}\nx-amz-content-sha256:{empty_hash}\nx-amz-date:{amz_date}\n"
+    signed_headers = "host;x-amz-content-sha256;x-amz-date"
+    canonical_request = "\n".join(
+        ["GET", canonical_uri, "", canonical_headers, signed_headers, empty_hash]
+    )
+
+    credential_scope = f"{date_stamp}/{region}/s3/aws4_request"
+    string_to_sign = "\n".join(
+        [
+            "AWS4-HMAC-SHA256",
+            amz_date,
+            credential_scope,
+            hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+        ]
+    )
+
+    def _hmac(k: bytes, msg: str) -> bytes:
+        return hmac.new(k, msg.encode("utf-8"), hashlib.sha256).digest()
+
+    k_date = _hmac(f"AWS4{app_key}".encode("utf-8"), date_stamp)
+    k_region = _hmac(k_date, region)
+    k_service = _hmac(k_region, "s3")
+    k_signing = _hmac(k_service, "aws4_request")
+    signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    headers = {
+        "Host": host,
+        "x-amz-content-sha256": empty_hash,
+        "x-amz-date": amz_date,
+        "Authorization": f"AWS4-HMAC-SHA256 Credential={key_id}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}",
+    }
+    return url, headers
+
+
+def _fetch_rules_from_b2(sub_code: str) -> Optional[Dict[str, Any]]:
+    """Fetches rules.json once from the Backblaze B2 data bucket."""
+    endpoint = os.getenv("B2_DATA_ENDPOINT", "").strip()
+    region = os.getenv("B2_DATA_REGION", "eu-central-003").strip()
+    bucket = os.getenv("B2_DATA_BUCKET", "").strip()
+    key_id = os.getenv("B2_DATA_KEY_ID", "").strip()
+    app_key = os.getenv("B2_DATA_APP_KEY", "").strip()
+    if not (endpoint and bucket and key_id and app_key):
+        return None
+
+    clean_sub = sub_code.upper().strip()
+    candidates = [
+        f"IAL_Mathematics_YMA01/WST01_S1/rules.json" if clean_sub in ("WST01", "S1", "YMA01") else "",
+        f"curriculum/rules/{clean_sub}_rules.json",
+        "curriculum/rules/WST01_rules.json",
     ]
-    rules_path = None
-    for rules_dir in candidate_dirs:
-        p = rules_dir / f"{sub_code}_rules.json"
+    with httpx.Client(timeout=8.0) as client:
+        for key in [c for c in candidates if c]:
+            try:
+                url, headers = _sign_s3_get_headers(endpoint, region, bucket, key_id, app_key, key)
+                resp = client.get(url, headers=headers)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if isinstance(data, dict):
+                        print(f"[Rules] Loaded official marking rules from B2: {key}")
+                        return data
+            except Exception as e:
+                print(f"[Rules] B2 fetch skipped for {key}: {e}")
+    return None
+
+
+def _format_rules_block(sub_code: str, r_data: Dict[str, Any]) -> str:
+    """Formats rules.json concisely (~500 tokens) while keeping every dependency/naming rule."""
+    att_rules = " | ".join(r_data.get("attempt_and_crossing_rules", []))
+    mis_rules = " | ".join(r_data.get("misread_rules", []))
+    isw_rule = r_data.get("isw_rule", "")
+    gen_guidance = " ".join(r_data.get("general_guidance", []))
+    mt = r_data.get("mark_types") or {}
+    m_rule = (mt.get("M") or {}).get("rule", "")
+    a_rule = (mt.get("A") or {}).get("rule", "")
+    b_rule = (mt.get("B") or {}).get("rule", "")
+    sub_rule = mt.get("subdivision_rule", "No half marks allowed.")
+    abbrs = r_data.get("abbreviations") or {}
+    abbr_str = "; ".join(f"{k}={v}" for k, v in abbrs.items())
+    return (
+        f"\nPEARSON EDEXCEL OFFICIAL MARKING RULES ({sub_code} — follow strictly for mark dependencies & exact mark codes M1/A1/B1/dM1/A1cso/A1ft):\n"
+        f"- General Guidance: {gen_guidance}\n"
+        f"- Mark Types: M ({m_rule}); A ({a_rule}); B ({b_rule}). {sub_rule}\n"
+        f"- Abbreviations: {abbr_str}\n"
+        f"- Attempts & crossing-out: {att_rules}\n"
+        f"- Misreads: {mis_rules}\n"
+        f"- ISW: {isw_rule}\n"
+    )
+
+
+def _load_concise_rules(sub_code: str) -> str:
+    """Loads official Edexcel rules once per subject (local disk -> Backblaze B2 -> fallback) and caches in memory."""
+    cache_key = (sub_code or "WST01").upper().strip()
+    if cache_key in _RULES_CACHE:
+        return _RULES_CACHE[cache_key]
+
+    candidate_paths = [
+        settings.DATA_DIR / "IAL_Mathematics_YMA01" / "WST01_S1" / "rules.json",
+        settings.BASE_DIR.parent / "data" / "IAL_Mathematics_YMA01" / "WST01_S1" / "rules.json",
+        settings.DATA_DIR / "curriculum" / "rules" / f"{cache_key}_rules.json",
+        settings.BASE_DIR.parent / "data" / "curriculum" / "rules" / f"{cache_key}_rules.json",
+        settings.DATA_DIR / "curriculum" / "rules" / "WST01_rules.json",
+        settings.BASE_DIR.parent / "data" / "curriculum" / "rules" / "WST01_rules.json",
+    ]
+    for p in candidate_paths:
         if p.exists():
-            rules_path = p
-            break
-        fallback = rules_dir / "WST01_rules.json"
-        if fallback.exists():
-            rules_path = fallback
-            break
+            try:
+                with open(p, "r", encoding="utf-8") as rf:
+                    r_data = json.load(rf)
+                formatted = _format_rules_block(cache_key, r_data)
+                _RULES_CACHE[cache_key] = formatted
+                return formatted
+            except Exception:
+                pass
 
-    if not rules_path:
-        return f"\nPEARSON EDEXCEL OFFICIAL MARKING RULES ({sub_code}):\n{_DEFAULT_EDEXCEL_RULES}\n"
+    b2_data = _fetch_rules_from_b2(cache_key)
+    if b2_data:
+        formatted = _format_rules_block(cache_key, b2_data)
+        _RULES_CACHE[cache_key] = formatted
+        return formatted
 
-    try:
-        with open(rules_path, "r", encoding="utf-8") as rf:
-            r_data = json.load(rf)
-        att_rules = " | ".join(r_data.get("attempt_and_crossing_rules", []))
-        mis_rules = " | ".join(r_data.get("misread_rules", []))
-        isw_rule = r_data.get("isw_rule", "")
-        gen_guidance = " ".join(r_data.get("general_guidance", [])[:4])
-        return (
-            f"\nPEARSON EDEXCEL OFFICIAL MARKING RULES ({sub_code}):\n"
-            f"- General Guidance: {gen_guidance}\n"
-            f"- Mark Types: M = Method; A = Accuracy (strictly requires relevant M mark: M0 -> A0); "
-            f"B = Unconditional accuracy (independent of M marks). Never subdivide marks.\n"
-            f"- Abbreviations: ft (√) = follow-through (ALL A marks are cao unless marked ft / is_follow_through=true); "
-            f"cso = correct solution only (no errors anywhere in part); cao = correct answer only; "
-            f"awrt = rounds to (3sf unless stated); oe = or equivalent; dep = dependent; indep = independent; "
-            f"* = printed answer ('Show that': every intermediate step must be shown).\n"
-            f"- Attempts & crossing-out: {att_rules} Crossed-out work is marked unless replaced.\n"
-            f"- Misreads: {mis_rules}\n"
-            f"- ISW: {isw_rule}\n"
-        )
-    except Exception:
-        return f"\nPEARSON EDEXCEL OFFICIAL MARKING RULES ({sub_code}):\n{_DEFAULT_EDEXCEL_RULES}\n"
+    fallback = f"\nPEARSON EDEXCEL OFFICIAL MARKING RULES ({cache_key}):\n{_DEFAULT_EDEXCEL_RULES}\n"
+    _RULES_CACHE[cache_key] = fallback
+    return fallback
 
 
 def build_transcription_prompt(question_data: Dict[str, Any]) -> str:
