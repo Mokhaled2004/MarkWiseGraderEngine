@@ -94,6 +94,7 @@ def calculate_grade(
     title, color = meta.get(grade, ("Needs Support", "rose"))
     return {
         "grade": grade,
+        "title": title,
         "grade_title": title,
         "badge_color": color,
         "percentage": f"{pct_val}%",
