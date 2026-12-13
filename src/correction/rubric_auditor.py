@@ -32,8 +32,9 @@ def check_transcription_arithmetic(parts_transcription: List[Dict[str, Any]]) ->
             warnings.append(
                 f"Part {label}: '{raw}' computes to {computed:.4g}, not {stated}. "
                 f"Re-inspect the handwritten ink of {a} and {b} on the page image for similar digits "
-                f"(4 vs 7, 1 vs 7, 3 vs 8, 5 vs 6, 0 vs 6, 2 vs 3, 9 vs 4, 11.55 vs 11.5) "
-                f"and report the ACTUAL handwritten value in working_summary."
+                f"(especially crossed European '7' with a horizontal bar vs '4', e.g. 7/14 = 0.5 misread as 4/14 = 0.5; "
+                f"also 1 vs 7, 3 vs 8, 5 vs 6, 0 vs 6, 2 vs 3, 9 vs 4, 11.55 vs 11.5). "
+                f"Report the ACTUAL handwritten digit in working_summary."
             )
 
     for part in parts_transcription:
@@ -307,8 +308,19 @@ def audit_and_enforce_rubric(
                             mp["reason"] = reason_msg
                             overridden_reasons.append(reason_msg)
 
+        # Rule: Never zero an M mark solely for rounding / significant figures / decimal places.
+        _round_words = ("round", "sig fig", "significant figure", "sf", "decimal place", "dp", "2sf", "3sf", "2 sf", "3 sf")
+        _wrong_method_words = ("incorrect method", "wrong method", "wrong formula", "did not substitute", "no attempt", "not attempted", "no handwritten")
+        for mp in mark_points:
+            c_up = mp.get("code", "").upper()
+            if c_up.startswith("M") and not mp.get("awarded", False):
+                r_low = str(mp.get("reason", "")).lower()
+                if any(k in r_low for k in _round_words) and not any(k in r_low for k in _wrong_method_words):
+                    mp["awarded"] = True
+                    mp["reason"] = f"Method mark {c_up} awarded: rounding/sig-fig formatting does not forfeit an M mark."
+
         # Deterministic awrt / rounding guard:
-        # 1) Protect valid rounding (e.g. 8.985 satisfies awrt 8.99).
+        # 1) Protect valid rounding (e.g. 0.14676 or 0.147 satisfies awrt 0.15; 8.985 satisfies awrt 8.99).
         # 2) HARD ENFORCE awrt failure: if guidance/reason specifies `awrt X` and student's value
         #    does NOT round to X (e.g. 2.59 is NOT awrt 2.57), forfeit that A/B mark.
         tol_mode = str(official_p.get("tolerance") or "").strip().lower()
@@ -316,14 +328,16 @@ def audit_and_enforce_rubric(
         is_awrt_part = tol_mode == "awrt" or any(
             "awrt" in str(m.get("guidance", "")).lower() for m in ms_items_official
         )
-        if is_awrt_part and tgt_val_str and _matches_awrt(ans_detected, tgt_val_str):
+        ans_num_m = re.search(r"-?\d+(?:\.\d+)?", ans_detected)
+        ans_num_str = ans_num_m.group(0) if ans_num_m else ans_detected
+        if is_awrt_part and tgt_val_str and _matches_awrt(ans_num_str, _strip_latex_simple(tgt_val_str)):
             for idx_mp, mp in enumerate(mark_points):
                 c_up = mp.get("code", "").upper()
                 if (c_up.startswith("A") or c_up.startswith("B")) and not mp.get("awarded", False):
                     r_low = str(mp.get("reason", "")).lower()
-                    if any(k in r_low for k in ("round", "unrounded", "subtraction", "decimal", "sf", "sig fig")):
+                    if any(k in r_low for k in _round_words):
                         mp["awarded"] = True
-                        mp["reason"] = f"Verified numerically: {ans_detected} satisfies awrt {tgt_val_str}."
+                        mp["reason"] = f"Verified numerically: {ans_num_str} satisfies awrt {_strip_latex_simple(tgt_val_str)}."
 
         for idx_mp, mp in enumerate(mark_points):
             c_up = mp.get("code", "").upper()
@@ -341,9 +355,13 @@ def audit_and_enforce_rubric(
             if not awrt_m:
                 continue
             awrt_tgt = awrt_m.group(1)
-            # Check student numeric value from reason (`a = 2.59 ... awrt 2.57`) or pure ans_detected
+            # Check student numeric value from reason (`a = 2.59`, `2.5852`, `value 2.59`) or pure ans_detected
             stu_cand = None
-            r_val_m = re.search(r"(?:[a-z]\s*=\s*|value\s*(?:of\s*)?|answer\s*(?:of\s*)?)(-?\d+(?:\.\d+)?)", r_text, re.IGNORECASE)
+            r_val_m = re.search(
+                r"(?:[a-z]\s*=\s*|value\s*(?:of\s*)?|answer\s*(?:of\s*)?|calculated\s+[a-z]\s+as\s+)(-?\d+(?:\.\d+)?)",
+                r_text,
+                re.IGNORECASE,
+            )
             if r_val_m and r_val_m.group(1) != awrt_tgt:
                 stu_cand = r_val_m.group(1)
             elif re.fullmatch(r"[-+]?\d+(?:\.\d+)?", ans_detected):
@@ -414,6 +432,11 @@ def audit_and_enforce_rubric(
             for mp in mark_points:
                 if mp.get("awarded") is True and _BLANK_PHRASE_RE.search(str(mp.get("reason", ""))):
                     mp["reason"] = f"Credit awarded for {mp.get('code', 'mark')} based on shown working."
+
+        # Strip any stray LaTeX `$` / braces from mark point reasons so cards always render clean text
+        for mp in mark_points:
+            if isinstance(mp.get("reason"), str):
+                mp["reason"] = _strip_latex_simple(mp["reason"])
 
         if overridden_reasons:
             any_part_overridden = True
