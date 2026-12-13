@@ -3,6 +3,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 from src.correction.auditor.math_checks import (
+    find_exact_digit_swap,
     matches_awrt,
     matches_exact_target,
     normalize_quote_text,
@@ -17,6 +18,112 @@ WRONG_METHOD_WORDS = (
     "incorrect method", "wrong method", "wrong formula", "did not substitute",
     "no attempt", "not attempted", "no handwritten",
 )
+
+
+def enforce_confusable_arithmetic_gate(
+    mark_points: List[Dict[str, Any]],
+    official_p: Dict[str, Any],
+    locked_part: Optional[Dict[str, Any]],
+    working_sum: str,
+    overridden_reasons: List[str],
+    eval_result: Optional[Dict[str, Any]] = None,
+) -> None:
+    """
+    Deterministic anti-confirmation-bias guard for any math paper:
+    If a transcribed division `A/B = C` fails arithmetic (A/B != C), AND a single-digit
+    confusable swap `A'/B' = C` (e.g. crossed European 7 <-> 4) is EXACT, AND the mark
+    scheme target matches the unswapped misread A/B (not A'/B'), then the student's
+    own decimal proves they wrote A'/B', not the mark scheme's A/B.
+    Prevents Stage 2 from crediting M1 for a misread digit due to mark-scheme bias.
+    """
+    if not any(mp.get("awarded", False) for mp in mark_points):
+        return
+
+    tgt_raw = str(official_p.get("target_answer") or "").strip()
+    accepted = official_p.get("accepted_forms") or []
+    candidates_text: List[str] = []
+    if locked_part:
+        candidates_text.extend(str(ln) for ln in (locked_part.get("working_lines") or []))
+    if working_sum:
+        candidates_text.append(working_sum)
+
+    frac_re = re.compile(
+        r"(-?\d+(?:\.\d+)?)\s*(÷|/)\s*(-?\d+(?:\.\d+)?)\s*=\s*(-?\d+(?:\.\d+)?)"
+    )
+    latex_frac_re = re.compile(
+        r"\\frac\{(-?\d+(?:\.\d+)?)\}\{(-?\d+(?:\.\d+)?)\}\s*=\s*(-?\d+(?:\.\d+)?)"
+    )
+
+    def _inspect(a_str: str, op: str, b_str: str, stated_str: str, raw: str) -> bool:
+        try:
+            a, b, stated = float(a_str), float(b_str), float(stated_str)
+        except ValueError:
+            return False
+        if abs(b) < 1e-12:
+            return False
+        computed = a / b
+        tol = max(abs(stated) * 0.0025, 0.011)
+        if abs(computed - stated) <= tol:
+            return False  # Consistent arithmetic — not a misread.
+        swap_hit = find_exact_digit_swap(a_str, op, b_str, stated)
+        if not swap_hit:
+            return False
+        def _parse_frac_or_float(val: str) -> Optional[float]:
+            clean = strip_latex_simple(str(val or "")).replace(",", "").strip()
+            if "=" in clean:
+                clean = clean.split("=")[-1].strip()
+            fm_val = re.fullmatch(r"\(?(-?\d+(?:\.\d+)?)\s*/\s*(-?\d+(?:\.\d+)?)\)?", clean)
+            if fm_val:
+                denom = float(fm_val.group(2))
+                return float(fm_val.group(1)) / denom if abs(denom) >= 1e-12 else None
+            try:
+                return float(clean)
+            except ValueError:
+                return None
+
+        # Only trigger when the unswapped expression matches the mark-scheme target
+        # (meaning the LLM may have hallucinated/preferred the target digit).
+        unswapped_matches_target = False
+        swapped_matches_target = False
+        if tgt_raw:
+            all_tgts = [tgt_raw, *(accepted or [])]
+            for cand_t in all_tgts:
+                t_val = _parse_frac_or_float(str(cand_t or ""))
+                if t_val is not None:
+                    if abs(computed - t_val) <= max(abs(t_val) * 0.015, 0.005):
+                        unswapped_matches_target = True
+                    if abs(stated - t_val) <= max(abs(t_val) * 0.015, 0.005):
+                        swapped_matches_target = True
+            if not unswapped_matches_target:
+                unswapped_matches_target, _ = matches_exact_target(f"{a_str}/{b_str}", tgt_raw, accepted)
+        else:
+            unswapped_matches_target = True
+        if not unswapped_matches_target or swapped_matches_target:
+            return False
+
+        for mp in mark_points:
+            if mp.get("awarded", False):
+                c_up = str(mp.get("code") or "M1").upper()
+                mp["awarded"] = False
+                msg = (
+                    f"{c_up} forfeited: transcribed '{raw}' contradicts itself, while "
+                    f"'{swap_hit} = {stated:g}' is exact — indicates the student wrote a different "
+                    f"value than the mark scheme target (flagged for review)."
+                )
+                mp["reason"] = msg
+                overridden_reasons.append(msg)
+        if eval_result is not None:
+            eval_result["needs_manual_review"] = True
+        return True
+
+    for txt in candidates_text:
+        norm = str(txt).replace("−", "-").replace("–", "-").replace("≈", "=").replace("(", "").replace(")", "")
+        for m in frac_re.finditer(norm):
+            if _inspect(m.group(1), m.group(2), m.group(3), m.group(4), m.group(0)):
+                return
+        for fm in latex_frac_re.finditer(norm):
+            if _inspect(fm.group(1), "/", fm.group(2), fm.group(3), fm.group(0)):
+                return
 
 
 def enforce_evidence_quotes(

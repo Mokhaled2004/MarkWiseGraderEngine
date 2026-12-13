@@ -3,6 +3,7 @@ from typing import Any, Dict, List, Optional
 
 from src.config import settings
 from src.correction.auditor.mark_gates import (
+    enforce_confusable_arithmetic_gate,
     enforce_dependency_gates,
     enforce_evidence_quotes,
     enforce_integer_guard,
@@ -122,6 +123,7 @@ def audit_and_enforce_rubric(
 
         overridden_reasons: List[str] = []
         enforce_evidence_quotes(mark_points, locked_part, is_visual_part, overridden_reasons, require_quote)
+        enforce_confusable_arithmetic_gate(mark_points, official_p, locked_part, working_sum, overridden_reasons, eval_result)
         enforce_integer_guard(mark_points, ms_items_official, ans_detected, overridden_reasons)
         enforce_show_that_and_exact_target(mark_points, official_p, ms_items_official, ans_detected, working_sum, overridden_reasons)
         enforce_rounding_and_awrt(mark_points, official_p, ms_items_official, ans_detected, overridden_reasons)
