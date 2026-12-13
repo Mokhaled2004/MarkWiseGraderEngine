@@ -130,7 +130,7 @@ async def index_pdf_pages_visually(doc: fitz.Document, dpi: int = 95) -> Dict[in
     if cached_map:
         return {int(k): list(v) for k, v in cached_map.items()}
 
-    thumbs = render_page_thumbnails(doc, dpi=dpi, max_width=720)
+    thumbs = render_page_thumbnails(doc, dpi=dpi, max_width=560)
     prompt = build_indexer_prompt()
 
     indexers = (
@@ -139,14 +139,18 @@ async def index_pdf_pages_visually(doc: fitz.Document, dpi: int = 95) -> Dict[in
         else (gemini_index_pages, nvidia_index_pages, openrouter_index_pages, groq_index_pages)
     )
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=60.0) as client:
         for indexer in indexers:
             q_to_pages = await indexer(client, thumbs, prompt)
             if q_to_pages is not None:
                 _write_json_cache(_INDEXER_CACHE_DIR, ikey, {str(k): v for k, v in q_to_pages.items()})
                 return q_to_pages
 
-    return STANDARD_24_PAGE_MAP
+    if len(doc) >= 19:
+        return STANDARD_24_PAGE_MAP
+    raise RuntimeError(
+        f"Visual Page Indexer failed on {len(doc)}-page PDF; cannot safely map questions."
+    )
 
 
 async def call_vision_async(

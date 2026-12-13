@@ -91,49 +91,71 @@ async def gemini_index_pages(
     thumbs: List[bytes],
     prompt: str,
 ) -> Optional[Dict[int, List[int]]]:
-    """Indexes PDF page thumbnails using Google Gemini Vision API."""
+    """Indexes PDF page thumbnails in 6-page batches using Google Gemini Vision API."""
     api_key = getattr(settings, "GEMINI_API_KEY", "")
     if not api_key or getattr(settings, "DISABLE_GEMINI", False):
         return None
 
-    parts: List[Dict[str, Any]] = []
-    for i, t in enumerate(thumbs):
-        b64 = base64.b64encode(t).decode("utf-8")
-        parts.append({"text": f"--- PAGE {i+1} ---"})
-        parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64}})
-    parts.append({"text": prompt})
+    chunk_size = 6
 
-    payload = {
-        "contents": [{"parts": parts}],
-        "generationConfig": {
-            "response_mime_type": "application/json",
-            "temperature": 0.0,
-            "topP": 1.0,
-            "topK": 1,
-        },
-    }
+    async def _index_chunk(offset: int, chunk_thumbs: List[bytes]) -> Optional[Dict[int, List[int]]]:
+        parts: List[Dict[str, Any]] = []
+        for i, t in enumerate(chunk_thumbs):
+            b64 = base64.b64encode(t).decode("utf-8")
+            parts.append({"text": f"--- PAGE {offset + i + 1} ---"})
+            parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64}})
+        parts.append({"text": prompt})
 
-    for model in _dedupe_models(INDEXER_MODELS):
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-        try:
-            await _acquire_gemini_rpm_slot()
-            resp = await client.post(url, json=payload, headers={"Content-Type": "application/json"})
-            if resp.status_code != 200:
+        payload = {
+            "contents": [{"parts": parts}],
+            "generationConfig": {
+                "response_mime_type": "application/json",
+                "temperature": 0.0,
+                "topP": 1.0,
+                "topK": 1,
+            },
+        }
+
+        for model in _dedupe_models(INDEXER_MODELS):
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+            try:
+                await _acquire_gemini_rpm_slot()
+                resp = await client.post(url, json=payload, headers={"Content-Type": "application/json"})
+                if resp.status_code != 200:
+                    print(f"[Visual Indexer] {model} HTTP {resp.status_code}: {resp.text[:160]}")
+                    continue
+                raw_json = resp.json()
+                text = _extract_candidate_text(raw_json)
+                data = extract_json_object(text)
+                chunk_map: Dict[int, List[int]] = {q: [] for q in range(1, 12)}
+                for item in data.get("pages", []):
+                    q = item.get("detected_question")
+                    p = item.get("page_number")
+                    if q and isinstance(q, int) and 1 <= q <= 11 and p:
+                        chunk_map[q].append(int(p))
+                return chunk_map
+            except Exception as e:
+                print(f"[Visual Indexer fallback] Model {model} failed: {type(e).__name__}: {e}")
                 continue
-            raw_json = resp.json()
-            text = _extract_candidate_text(raw_json)
-            data = extract_json_object(text)
-            q_to_pages: Dict[int, List[int]] = {q: [] for q in range(1, 8)}
-            for item in data.get("pages", []):
-                q = item.get("detected_question")
-                p = item.get("page_number")
-                if q and isinstance(q, int) and 1 <= q <= 7 and p:
-                    q_to_pages[q].append(p)
-            return q_to_pages
-        except Exception as e:
-            print(f"[Visual Indexer fallback] Model {model} failed: {e}")
+        return None
+
+    batches = [
+        _index_chunk(off, thumbs[off : off + chunk_size])
+        for off in range(0, len(thumbs), chunk_size)
+    ]
+    results = await asyncio.gather(*batches)
+    if any(r is None for r in results):
+        return None
+
+    merged: Dict[int, List[int]] = {q: [] for q in range(1, 12)}
+    for r in results:
+        if not r:
             continue
-    return None
+        for q, pages in r.items():
+            merged.setdefault(q, []).extend(pages)
+    for q in merged:
+        merged[q] = sorted(set(merged[q]))
+    return merged
 
 
 async def gemini_grade_vision(
