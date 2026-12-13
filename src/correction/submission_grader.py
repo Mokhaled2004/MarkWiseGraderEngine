@@ -376,15 +376,17 @@ async def grade_submission_pipeline(
                 "token_usage": t_usage,
             }
         except Exception as e:
-            print(f"[Grader Error] Question {q_num} failed all retries: {type(e).__name__}: {e}")
+            err_summary = f"{type(e).__name__}: {str(e)[:180]}"
+            print(f"[Grader Error] Question {q_num} failed all retries: {err_summary}")
             return {
                 "question_number": q_num,
                 "chapter_title": chapter_title,
                 "total_marks": q_max,
                 "marks_awarded": 0,
                 "is_failed": True,
+                "error_detail": err_summary,
                 "parts": [],
-                "examiner_feedback": "EVALUATION FAILED: External AI vision service was temporarily unavailable after multiple retries. Please re-run grading for this script.",
+                "examiner_feedback": f"EVALUATION FAILED ({err_summary}). Please re-run grading for this script.",
                 "strengths": [],
                 "common_pitfalls": [],
             }
