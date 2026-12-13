@@ -1,5 +1,5 @@
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 def check_transcription_arithmetic(parts_transcription: List[Dict[str, Any]]) -> List[str]:
@@ -69,6 +69,57 @@ _BLANK_PHRASE_RE = re.compile(
     r"\b(not\s+attempted|no\s+handwritten\s+work|no\s+answer\s+attempted|did\s+not\s+attempt|unattempted)\b",
     re.IGNORECASE,
 )
+
+
+def _strip_latex_simple(text: str) -> str:
+    """Strips LaTeX math delimiters and formatting wrappers for clean comparison & display."""
+    s = str(text or "").strip()
+    s = s.replace("$", "")
+    s = re.sub(r"\\(?:text|mathrm|mathbf|mathit)\s*\{([^}]*)\}", r"\1", s)
+    s = re.sub(r"\\[,;!]", " ", s)
+    s = s.replace("{", "").replace("}", "")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _extract_numeric_rhs(text: str) -> Optional[float]:
+    """Extracts numeric value from bare number or equation RHS (e.g. '$S_{mp} = 1373.6$' -> 1373.6)."""
+    clean = _strip_latex_simple(text).replace(",", "")
+    if "=" in clean:
+        clean = clean.split("=")[-1].strip()
+    m = re.fullmatch(r"[-+]?\d+(?:\.\d+)?", clean)
+    if not m:
+        return None
+    try:
+        return float(m.group(0))
+    except ValueError:
+        return None
+
+
+def _matches_exact_target(student_ans: str, tgt_raw: str, accepted_forms: List[Any]) -> Tuple[bool, str]:
+    """Checks exact match after stripping LaTeX & comparing numeric RHS when applicable."""
+    display_tgt = _strip_latex_simple(tgt_raw)
+    if "=" in display_tgt:
+        rhs = display_tgt.split("=")[-1].strip()
+        if rhs:
+            display_tgt = rhs
+
+    stu_clean = _strip_latex_simple(student_ans).lower()
+    stu_num = _extract_numeric_rhs(student_ans)
+    candidates = [tgt_raw, *(accepted_forms or [])]
+
+    for cand in candidates:
+        cand_clean = _strip_latex_simple(str(cand or "")).lower()
+        if not cand_clean:
+            continue
+        if stu_clean == cand_clean:
+            return True, display_tgt
+        if "=" in cand_clean and stu_clean == cand_clean.split("=")[-1].strip():
+            return True, display_tgt
+        cand_num = _extract_numeric_rhs(str(cand or ""))
+        if stu_num is not None and cand_num is not None and abs(stu_num - cand_num) < 1e-6:
+            return True, display_tgt
+
+    return False, display_tgt
 
 
 def _mark_weight(code: str) -> int:
@@ -222,7 +273,8 @@ def audit_and_enforce_rubric(
         # Universal "Show that" Intermediate-Steps Guard:
         # Stating the printed target value on its own without showing intermediate arithmetic/algebra scores M0.
         is_show_that = (official_p.get("command_word") == "Show that") or any(
-            "*" in str(m.get("code", "")) for m in ms_items_official
+            "*" in str(m.get("code") or m.get("mark_type") or m.get("mark_code") or "")
+            for m in ms_items_official
         )
         if is_show_that:
             op_count = len(re.findall(r"[+\-*×÷/^²]|\\frac", working_sum))
@@ -236,23 +288,23 @@ def audit_and_enforce_rubric(
                         overridden_reasons.append(reason_msg)
                         break
 
-        # Universal Show-That / Exact Target Guard (applies across all papers)
+        # Universal Show-That / Exact Target Guard (normalizes LaTeX & compares numeric RHS cleanly)
         if (official_p.get("command_word") == "Show that" or official_p.get("tolerance") == "exact") and official_p.get("target_answer"):
-            tgt_raw = str(official_p.get("target_answer") or "").strip().lower()
-            accepted_raw = [str(a).strip().lower() for a in (official_p.get("accepted_forms") or [])]
-            valid_targets = {tgt_raw, *accepted_raw} - {""}
-            import re as _re
-            num_match = _re.fullmatch(r"[-+]?\d+(?:\.\d+)?", ans_detected)
-            if num_match and ans_detected not in valid_targets:
-                for idx_mp, mp in enumerate(mark_points):
-                    c_up = mp.get("code", "").upper()
-                    off_mp = ms_items_official[idx_mp] if idx_mp < len(ms_items_official) else {}
-                    is_ft = "FT" in c_up or bool(off_mp.get("is_follow_through"))
-                    if (c_up.startswith("A") or c_up.startswith("B")) and not is_ft and mp.get("awarded", False):
-                        mp["awarded"] = False
-                        reason_msg = f"{c_up} forfeited: transcribed answer '{ans_detected}' does not match exact target '{tgt_raw}'."
-                        mp["reason"] = reason_msg
-                        overridden_reasons.append(reason_msg)
+            tgt_raw = str(official_p.get("target_answer") or "").strip()
+            accepted_list = official_p.get("accepted_forms") or []
+            num_match = re.fullmatch(r"[-+]?\d+(?:\.\d+)?", ans_detected)
+            if num_match:
+                is_match, display_tgt = _matches_exact_target(ans_detected, tgt_raw, accepted_list)
+                if not is_match:
+                    for idx_mp, mp in enumerate(mark_points):
+                        c_up = mp.get("code", "").upper()
+                        off_mp = ms_items_official[idx_mp] if idx_mp < len(ms_items_official) else {}
+                        is_ft = "FT" in c_up or bool(off_mp.get("is_follow_through"))
+                        if (c_up.startswith("A") or c_up.startswith("B")) and not is_ft and mp.get("awarded", False):
+                            mp["awarded"] = False
+                            reason_msg = f"{c_up} forfeited: transcribed answer '{ans_detected}' does not match exact target '{display_tgt}'."
+                            mp["reason"] = reason_msg
+                            overridden_reasons.append(reason_msg)
 
         # Deterministic awrt / rounding guard: if mark scheme allows awrt and student's numeric answer
         # rounds cleanly to target_answer (e.g. 8.985 for awrt 8.99), do not allow a false rounding penalty.
