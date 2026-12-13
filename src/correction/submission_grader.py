@@ -407,8 +407,10 @@ async def grade_submission_pipeline(
     total_paper_s = round(time.perf_counter() - t_paper_start, 2)
     print(f"[Timer] Paper '{paper_label}' graded in {total_paper_s}s (ink_filter={ink_filter_s}s, ai_grading={ai_grading_s}s)")
 
-    total_awarded = sum(q.get("marks_awarded", 0) for q in graded_questions)
-    total_available = sum(q.get("total_marks", 0) for q in graded_questions)
+    from src.correction.rubric_auditor import validate_paper_totals
+    totals = validate_paper_totals(graded_questions)
+    total_awarded = totals["total_marks_awarded"]
+    total_available = totals["total_marks_available"]
 
     def _prefix_q(q_num: int, item: str) -> str:
         s = str(item).strip()

@@ -322,6 +322,7 @@ OUTPUT STRICT JSON ONLY:
         {{
           "code": "B1",
           "awarded": true,
+          "evidence_quote": "EXACT verbatim substring from <student_submission> proving this mark (empty string '' if not awarded)",
           "reason": "Exact reason for this mark citing 'Line N' and student vs expected value (e.g. 'You standardised using (508 - 502)/3 on Line 1.' or 'Expected 1 - 2 x 0.0228 = 0.9544; you subtracted P(Z < -2) giving 0.')"
         }}
       ],

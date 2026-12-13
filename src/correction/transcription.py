@@ -185,19 +185,21 @@ async def transcribe_question(
         return TranscriptionResult()
     passes = [first_pass]
 
-    # Run a 2nd verification pass ONLY if any part looks ambiguous or arithmetic-mismatched
-    # (keeps NVIDIA NIM load at 1x per question instead of 2-3x, preventing ReadTimeout throttling).
+    # Run blind consensus passes (controlled by TRANSCRIPTION_PASSES; 2nd pass runs when >=2,
+    # 3rd tie-breaker pass runs on disagreements or arithmetic alerts when >=3).
     from src.correction.rubric_auditor import check_transcription_arithmetic
+    max_passes = max(1, min(3, int(getattr(settings, "TRANSCRIPTION_PASSES", 3))))
     first_parts = first_pass.get("parts_transcription") or []
     arith_alerts = check_transcription_arithmetic(first_parts)
     disputed: Dict[str, List[str]] = {}
-    if arith_alerts:
-        print(f"[Transcription] Q{q_num}: arithmetic alert(s) {len(arith_alerts)} — running 2nd verification read.")
+    if max_passes >= 2:
+        if arith_alerts:
+            print(f"[Transcription] Q{q_num}: arithmetic alert(s) {len(arith_alerts)} — running 2nd verification read.")
         second_pass = await _run(*_PASS_CONFIGS[1])
         if second_pass:
             passes.append(second_pass)
             disputed = find_disagreements(passes, labels)
-            if disputed:
+            if max_passes >= 3 and (disputed or arith_alerts):
                 third = await _run(*_PASS_CONFIGS[2])
                 if third:
                     passes.append(third)

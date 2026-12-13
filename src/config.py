@@ -76,6 +76,10 @@ class Settings(BaseSettings):
     GEMINI_MAX_RPM: int = int(os.getenv("GEMINI_MAX_RPM", "150"))
     # Disabled by default so every Re-grade reads, grades, and audits the student PDF fresh
     ENABLE_STUDENT_CACHE: bool = os.getenv("ENABLE_STUDENT_CACHE", "false").lower() == "true"
+    # Blind OCR consensus passes (default 2, up to 3 on disagreements/arithmetic alerts)
+    TRANSCRIPTION_PASSES: int = int(os.getenv("TRANSCRIPTION_PASSES", "3"))
+    # Verify every awarded mark's cited `evidence_quote` exists in the locked transcript
+    REQUIRE_EVIDENCE_QUOTE: bool = os.getenv("REQUIRE_EVIDENCE_QUOTE", "true").lower() == "true"
     STRICT_GEMINI_ONLY: bool = os.getenv("STRICT_GEMINI_ONLY", "true").lower() == "true"
     
     # API Settings
