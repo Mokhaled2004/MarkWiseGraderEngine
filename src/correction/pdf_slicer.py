@@ -138,15 +138,23 @@ def compute_page_ink_scores(doc: fitz.Document) -> Dict[int, float]:
     return scores
 
 
+def _is_coloured_ink_document(ink_scores: Optional[Dict[int, float]]) -> bool:
+    """True only when at least half of the pages clearly contain coloured ink (protects black-ink scans with 1 tinted page)."""
+    if not ink_scores:
+        return False
+    coloured_pages = sum(1 for v in ink_scores.values() if v >= _DOC_COLOURED_RATIO_MIN)
+    return coloured_pages >= max(2, len(ink_scores) // 2)
+
+
 def filter_pages_with_ink(page_numbers: List[int], ink_scores: Optional[Dict[int, float]]) -> List[int]:
     """
     Drops blank "continued" pages for a question. Conservative by design:
-    - Disabled entirely unless the script clearly uses coloured ink (black-ink scans are never filtered).
+    - Disabled entirely unless the majority of the script clearly uses coloured ink (black-ink scans are never filtered).
     - Always keeps at least one page (the one with the most ink).
     """
     if not page_numbers or not ink_scores:
         return page_numbers
-    if max(ink_scores.values(), default=0.0) < _DOC_COLOURED_RATIO_MIN:
+    if not _is_coloured_ink_document(ink_scores):
         return page_numbers
     kept = [p for p in page_numbers if ink_scores.get(p, 1.0) >= _PAGE_INK_RATIO_MIN]
     if not kept:
@@ -169,7 +177,7 @@ def detect_blank_parts(
     """
     if not page_numbers or not part_labels or not ink_scores:
         return []
-    if max(ink_scores.values(), default=0.0) < _DOC_COLOURED_RATIO_MIN:
+    if not _is_coloured_ink_document(ink_scores):
         return []
 
     # Locate (page_idx, y0) for each requested part label in order
