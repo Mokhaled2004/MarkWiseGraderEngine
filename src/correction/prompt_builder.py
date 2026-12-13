@@ -16,6 +16,7 @@ def build_indexer_prompt() -> str:
     return """You are an Examination Script Page Indexer for Pearson Edexcel IAL Statistics S1.
 Carefully inspect each page image and identify:
 1. Which Question number (e.g. 1, 2, 3, 4, 5, 6, 7...) is printed or written on this page.
+   - IMPORTANT: Look closely at the TOP-LEFT of lined answer pages for "Question N continued" (e.g. "Question 2 continued", "Question 6 continued"). A continuation page MUST be tagged with that same question number N — NEVER set detected_question to null on a "Question N continued" page!
 2. Whether this page has student handwritten work.
 
 Return STRICT JSON adhering to this schema:
@@ -29,7 +30,7 @@ Return STRICT JSON adhering to this schema:
     }
   ]
 }
-If a page has no question (e.g. cover page or formula sheet), set detected_question to null.
+Only set detected_question to null on cover/instruction pages, formula sheets, or completely blank/unrelated pages with no question header.
 """
 
 

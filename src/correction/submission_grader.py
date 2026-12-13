@@ -300,6 +300,19 @@ async def grade_submission_pipeline(
         if doc_len < max_q_page or not page_map:
             print(f"[MarkWise Slicer] Script length ({doc_len}) differs from schema pages (max {max_q_page}). Triggering AI Visual Indexer...")
             page_map = await index_pdf_pages_visually(pdf_doc)
+            # Fill any unclaimed continuation pages between consecutive questions (e.g. "Question N continued")
+            claimed = {p for ps in page_map.values() for p in ps}
+            ordered_qs = sorted(
+                ((q, min(ps)) for q, ps in page_map.items() if ps),
+                key=lambda item: item[1],
+            )
+            for idx_q, (q_num, start_p) in enumerate(ordered_qs):
+                next_start = ordered_qs[idx_q + 1][1] if idx_q + 1 < len(ordered_qs) else doc_len + 1
+                for p_gap in range(start_p + 1, next_start):
+                    if p_gap not in claimed:
+                        page_map[q_num].append(p_gap)
+                        claimed.add(p_gap)
+                page_map[q_num] = sorted(set(page_map[q_num]))
             print(f"[MarkWise Slicer] AI Visual Indexer mapped questions: {page_map}")
         else:
             print(f"[MarkWise Slicer] Schema page map applied: {page_map}")
