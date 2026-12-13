@@ -31,8 +31,9 @@ def check_transcription_arithmetic(parts_transcription: List[Dict[str, Any]]) ->
         if abs(computed - stated) > tol:
             warnings.append(
                 f"Part {label}: '{raw}' computes to {computed:.4g}, not {stated}. "
-                f"Re-inspect the handwritten ink of {a} and {b} on the page image (e.g. 11.55 vs 11.5, 0.25 vs 0.23) "
-                f"and report the ACTUAL handwritten divisor/value in working_summary."
+                f"Re-inspect the handwritten ink of {a} and {b} on the page image for similar digits "
+                f"(4 vs 7, 1 vs 7, 3 vs 8, 5 vs 6, 0 vs 6, 2 vs 3, 9 vs 4, 11.55 vs 11.5) "
+                f"and report the ACTUAL handwritten value in working_summary."
             )
 
     for part in parts_transcription:
@@ -306,8 +307,10 @@ def audit_and_enforce_rubric(
                             mp["reason"] = reason_msg
                             overridden_reasons.append(reason_msg)
 
-        # Deterministic awrt / rounding guard: if mark scheme allows awrt and student's numeric answer
-        # rounds cleanly to target_answer (e.g. 8.985 for awrt 8.99), do not allow a false rounding penalty.
+        # Deterministic awrt / rounding guard:
+        # 1) Protect valid rounding (e.g. 8.985 satisfies awrt 8.99).
+        # 2) HARD ENFORCE awrt failure: if guidance/reason specifies `awrt X` and student's value
+        #    does NOT round to X (e.g. 2.59 is NOT awrt 2.57), forfeit that A/B mark.
         tol_mode = str(official_p.get("tolerance") or "").strip().lower()
         tgt_val_str = str(official_p.get("target_answer") or "").strip()
         is_awrt_part = tol_mode == "awrt" or any(
@@ -321,6 +324,35 @@ def audit_and_enforce_rubric(
                     if any(k in r_low for k in ("round", "unrounded", "subtraction", "decimal", "sf", "sig fig")):
                         mp["awarded"] = True
                         mp["reason"] = f"Verified numerically: {ans_detected} satisfies awrt {tgt_val_str}."
+
+        for idx_mp, mp in enumerate(mark_points):
+            c_up = mp.get("code", "").upper()
+            if not (c_up.startswith("A") or c_up.startswith("B")) or not mp.get("awarded", False):
+                continue
+            off_mp = ms_items_official[idx_mp] if idx_mp < len(ms_items_official) else {}
+            is_ft = "FT" in c_up or bool(off_mp.get("is_follow_through"))
+            if is_ft:
+                continue
+            g_text = str(off_mp.get("guidance", "")) + " " + str(off_mp.get("scheme_md", ""))
+            r_text = str(mp.get("reason", ""))
+            awrt_m = re.search(r"awrt\s+(-?\d+(?:\.\d+)?)", g_text, re.IGNORECASE)
+            if not awrt_m:
+                awrt_m = re.search(r"awrt\s+(-?\d+(?:\.\d+)?)", r_text, re.IGNORECASE)
+            if not awrt_m:
+                continue
+            awrt_tgt = awrt_m.group(1)
+            # Check student numeric value from reason (`a = 2.59 ... awrt 2.57`) or pure ans_detected
+            stu_cand = None
+            r_val_m = re.search(r"(?:[a-z]\s*=\s*|value\s*(?:of\s*)?|answer\s*(?:of\s*)?)(-?\d+(?:\.\d+)?)", r_text, re.IGNORECASE)
+            if r_val_m and r_val_m.group(1) != awrt_tgt:
+                stu_cand = r_val_m.group(1)
+            elif re.fullmatch(r"[-+]?\d+(?:\.\d+)?", ans_detected):
+                stu_cand = ans_detected
+            if stu_cand is not None and not _matches_awrt(stu_cand, awrt_tgt):
+                mp["awarded"] = False
+                reason_msg = f"{c_up} forfeited: {stu_cand} does not round to awrt {awrt_tgt}."
+                mp["reason"] = reason_msg
+                overridden_reasons.append(reason_msg)
 
         # Enforce dM1, M -> A dependency gate, and cso / A1* rules
         last_m_awarded = True

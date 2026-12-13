@@ -354,6 +354,11 @@ async def grade_submission_pipeline(
                 grade_question_from_image_async(q_img, q_data, blank_parts=blank_parts), timeout=240.0
             )
             t_usage = eval_result.pop("_token_usage", None) or {}
+            q_info_obj = q_data.get("question", q_data)
+            official_parts_list = q_info_obj.get("parts", []) if isinstance(q_info_obj, dict) else []
+            parts_out = eval_result.get("parts_grading") or []
+            if official_parts_list and len(parts_out) == 0:
+                raise RuntimeError(f"Empty parts_grading returned for Question {q_num} (expected {len(official_parts_list)} parts).")
             return {
                 "question_number": q_num,
                 "chapter_title": chapter_title,
@@ -361,7 +366,7 @@ async def grade_submission_pipeline(
                 "marks_awarded": eval_result.get("student_marks_awarded", 0),
                 "pages": q_pages,
                 "page_number": q_pages[-1] if q_pages else None,
-                "parts": eval_result.get("parts_grading", []),
+                "parts": parts_out,
                 "examiner_feedback": eval_result.get("question_feedback", "Graded against official Edexcel mark scheme."),
                 "strengths": eval_result.get("strengths", []),
                 "common_pitfalls": eval_result.get("common_pitfalls_observed", []),
