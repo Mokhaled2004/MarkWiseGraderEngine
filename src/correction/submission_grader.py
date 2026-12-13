@@ -252,6 +252,7 @@ async def grade_submission_pipeline(
     candidate_number: Optional[str],
     question_number: Optional[int],
     persist: bool = True,
+    grade_boundaries: Optional[Dict[str, Any]] = None,
     current_user: Optional[User],
     db: AsyncSession,
 ) -> Dict[str, Any]:
@@ -438,7 +439,7 @@ async def grade_submission_pipeline(
         for p in q.get("common_pitfalls", [])
         if str(p).strip()
     ]
-    grade_info = calculate_grade(total_awarded, total_available)
+    grade_info = calculate_grade(total_awarded, total_available, boundaries=grade_boundaries)
     failed_questions = sorted(
         q.get("question_number", 0) for q in graded_questions if q.get("is_failed")
     )

@@ -181,6 +181,7 @@ async def grade_submission(
     candidate_number: Optional[str] = Form("1042"),
     question_number: Optional[int] = Form(None),
     persist: bool = Form(True),
+    grade_boundaries: Optional[str] = Form(None),
     current_user: Optional[User] = Depends(get_optional_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -201,6 +202,15 @@ async def grade_submission(
     if not content:
         raise HTTPException(status_code=400, detail="Empty file uploaded")
 
+    parsed_boundaries = None
+    if grade_boundaries:
+        try:
+            loaded = json.loads(grade_boundaries)
+            if isinstance(loaded, dict):
+                parsed_boundaries = loaded
+        except Exception:
+            parsed_boundaries = None
+
     return await grade_submission_pipeline(
         content=content,
         filename=(file.filename or "").lower(),
@@ -211,6 +221,7 @@ async def grade_submission(
         candidate_number=candidate_number,
         question_number=question_number,
         persist=persist,
+        grade_boundaries=parsed_boundaries,
         current_user=current_user,
         db=db,
     )
