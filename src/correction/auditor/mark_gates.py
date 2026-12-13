@@ -102,8 +102,8 @@ def enforce_confusable_arithmetic_gate(
             return False
 
         for mp in mark_points:
+            c_up = str(mp.get("code") or "M1").upper()
             if mp.get("awarded", False):
-                c_up = str(mp.get("code") or "M1").upper()
                 mp["awarded"] = False
                 msg = (
                     f"{c_up} forfeited: transcribed '{raw}' contradicts itself, while "
@@ -112,6 +112,11 @@ def enforce_confusable_arithmetic_gate(
                 )
                 mp["reason"] = msg
                 overridden_reasons.append(msg)
+            elif f"{a_str}/{b_str}" in str(mp.get("reason", "")).replace(" ", ""):
+                mp["reason"] = (
+                    f"{c_up} not awarded: '{raw}' is mathematically inconsistent and matches "
+                    f"'{swap_hit} = {stated:g}' instead of the mark scheme target (flagged for review)."
+                )
         if eval_result is not None:
             eval_result["needs_manual_review"] = True
         return True
@@ -255,7 +260,9 @@ def enforce_rounding_and_awrt(
             r_low = str(mp.get("reason", "")).lower()
             if any(k in r_low for k in ROUND_WORDS) and not any(k in r_low for k in WRONG_METHOD_WORDS):
                 mp["awarded"] = True
-                mp["reason"] = f"Method mark {c_up} awarded: rounding/sig-fig formatting does not forfeit an M mark."
+                reason_msg = f"Method mark {c_up} awarded: rounding/sig-fig formatting does not forfeit an M mark."
+                mp["reason"] = reason_msg
+                overridden_reasons.append(reason_msg)
 
     # 2. Protect valid awrt rounding on A/B marks (e.g. 0.147 satisfies awrt 0.15).
     tol_mode = str(official_p.get("tolerance") or "").strip().lower()
@@ -272,7 +279,9 @@ def enforce_rounding_and_awrt(
                 r_low = str(mp.get("reason", "")).lower()
                 if any(k in r_low for k in ROUND_WORDS):
                     mp["awarded"] = True
-                    mp["reason"] = f"Verified numerically: {ans_num_str} satisfies awrt {strip_latex_simple(tgt_val_str)}."
+                    reason_msg = f"Verified numerically: {ans_num_str} satisfies awrt {strip_latex_simple(tgt_val_str)}."
+                    mp["reason"] = reason_msg
+                    overridden_reasons.append(reason_msg)
 
     # 3. Hard forfeit any non-ft A/B mark whose value does NOT round to `awrt X`.
     for idx_mp, mp in enumerate(mark_points):
