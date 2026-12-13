@@ -16,7 +16,45 @@ def check_transcription_arithmetic(parts_transcription: List[Dict[str, Any]]) ->
         r"\\frac\{(-?\d+(?:\.\d+)?)\}\{(-?\d+(?:\.\d+)?)\}\s*=\s*(-?\d+(?:\.\d+)?)"
     )
 
-    def _check(label: str, raw: str, a: float, op: str, b: float, stated: float) -> None:
+    _CONFUSABLE_DIGITS = {
+        "4": ("7", "9"),
+        "7": ("4", "1", "2"),
+        "1": ("7",),
+        "3": ("8", "5", "2"),
+        "8": ("3", "0"),
+        "5": ("3", "6"),
+        "6": ("5", "0"),
+        "0": ("6", "8"),
+        "2": ("3", "7"),
+        "9": ("4", "0"),
+    }
+
+    def _find_exact_digit_swap(a_str: str, op: str, b_str: str, stated: float) -> Optional[str]:
+        def _eval(x: float, y: float) -> Optional[float]:
+            if op in ("÷", "/"):
+                return x / y if abs(y) >= 1e-12 else None
+            if op in ("×", "*"):
+                return x * y
+            return x + y if op == "+" else x - y
+
+        for side_idx, raw_num in ((0, a_str), (1, b_str)):
+            for i, ch in enumerate(raw_num):
+                for rep in _CONFUSABLE_DIGITS.get(ch, ()):
+                    cand_str = raw_num[:i] + rep + raw_num[i + 1:]
+                    try:
+                        cand_val = float(cand_str)
+                    except ValueError:
+                        continue
+                    x = cand_val if side_idx == 0 else float(a_str)
+                    y = float(b_str) if side_idx == 0 else cand_val
+                    res = _eval(x, y)
+                    if res is not None and abs(res - stated) <= max(abs(stated) * 0.0025, 0.005):
+                        return f"{cand_str} {op} {b_str}" if side_idx == 0 else f"{a_str} {op} {cand_str}"
+        return None
+
+    def _check(label: str, raw: str, a_str: str, op: str, b_str: str, stated: float) -> None:
+        a = float(a_str)
+        b = float(b_str)
         if op in ("÷", "/"):
             if abs(b) < 1e-12:
                 return
@@ -29,12 +67,15 @@ def check_transcription_arithmetic(parts_transcription: List[Dict[str, Any]]) ->
             computed = a - b
         tol = max(abs(stated) * 0.0025, 0.011)
         if abs(computed - stated) > tol:
+            swap_hit = _find_exact_digit_swap(a_str, op, b_str, stated)
+            swap_note = (
+                f" MATHEMATICAL MATCH: '{swap_hit} = {stated:g}' IS EXACT — re-inspect the ink to see if the digit was misread (e.g. crossed European '7' misread as '4')!"
+                if swap_hit
+                else ""
+            )
             warnings.append(
-                f"Part {label}: '{raw}' computes to {computed:.4g}, not {stated}. "
-                f"Re-inspect the handwritten ink of {a} and {b} on the page image for similar digits "
-                f"(especially crossed European '7' with a horizontal bar vs '4', e.g. 7/14 = 0.5 misread as 4/14 = 0.5; "
-                f"also 1 vs 7, 3 vs 8, 5 vs 6, 0 vs 6, 2 vs 3, 9 vs 4, 11.55 vs 11.5). "
-                f"Report the ACTUAL handwritten digit in working_summary."
+                f"Part {label}: '{raw}' computes to {computed:.4g}, not {stated}.{swap_note} "
+                f"Re-inspect the handwritten ink of {a_str} and {b_str} on the page image and report the ACTUAL handwritten digit in working_summary."
             )
 
     for part in parts_transcription:
@@ -51,12 +92,12 @@ def check_transcription_arithmetic(parts_transcription: List[Dict[str, Any]]) ->
             )
             for m in expr_re.finditer(norm):
                 try:
-                    _check(label, m.group(0), float(m.group(1)), m.group(2), float(m.group(3)), float(m.group(4)))
+                    _check(label, m.group(0), m.group(1), m.group(2), m.group(3), float(m.group(4)))
                 except ValueError:
                     continue
             for fm in frac_re.finditer(norm):
                 try:
-                    _check(label, fm.group(0), float(fm.group(1)), "/", float(fm.group(2)), float(fm.group(3)))
+                    _check(label, fm.group(0), fm.group(1), "/", fm.group(2), float(fm.group(3)))
                 except ValueError:
                     continue
     return warnings
@@ -355,20 +396,38 @@ def audit_and_enforce_rubric(
             if not awrt_m:
                 continue
             awrt_tgt = awrt_m.group(1)
-            # Check student numeric value from reason (`2.59 (awrt 2.57)`, `a = 2.59`, `2.5852`) or pure ans_detected
+            # Check student numeric value from:
+            # (a) reason (`2.59 (awrt 2.57)`, `value for a (2.59)`, `a = 2.59`)
+            # (b) pure `ans_detected` OR closest numeric coefficient inside an equation (`p = 2.59 + 0.227m`)
             stu_cand = None
+            r_paren_m = re.search(r"(-?\d+(?:\.\d+)?)\s*\(\s*awrt\s+", r_text, re.IGNORECASE)
+            r_for_paren_m = re.search(r"for\s+[a-z]\s*\(\s*(-?\d+(?:\.\d+)?)\s*\)", r_text, re.IGNORECASE)
             r_val_m = re.search(
                 r"(?:[a-z]\s*=\s*|value\s*(?:of\s*)?|answer\s*(?:of\s*)?|calculated\s+[a-z]\s+as\s+)(-?\d+(?:\.\d+)?)",
                 r_text,
                 re.IGNORECASE,
             )
-            r_paren_m = re.search(r"(-?\d+(?:\.\d+)?)\s*\(\s*awrt\s+", r_text, re.IGNORECASE)
             if r_paren_m and r_paren_m.group(1) != awrt_tgt:
                 stu_cand = r_paren_m.group(1)
+            elif r_for_paren_m and r_for_paren_m.group(1) != awrt_tgt:
+                stu_cand = r_for_paren_m.group(1)
             elif r_val_m and r_val_m.group(1) != awrt_tgt:
                 stu_cand = r_val_m.group(1)
             elif re.fullmatch(r"[-+]?\d+(?:\.\d+)?", ans_detected):
                 stu_cand = ans_detected
+            elif "=" in ans_detected:
+                try:
+                    tgt_f = float(awrt_tgt)
+                    eq_nums = [
+                        n for n in re.findall(r"-?\d+(?:\.\d+)?", ans_detected.split("=")[-1])
+                        if abs(float(n) - tgt_f) <= max(abs(tgt_f) * 0.25, 0.2)
+                    ]
+                    if eq_nums:
+                        closest = min(eq_nums, key=lambda n: abs(float(n) - tgt_f))
+                        if closest != awrt_tgt:
+                            stu_cand = closest
+                except ValueError:
+                    pass
             if stu_cand is not None and not _matches_awrt(stu_cand, awrt_tgt):
                 mp["awarded"] = False
                 reason_msg = f"{c_up} forfeited: {stu_cand} does not round to awrt {awrt_tgt}."
