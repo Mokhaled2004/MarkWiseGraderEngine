@@ -229,18 +229,6 @@ async def load_paper_questions_from_db(
     return paper.id, loaded
 
 
-def build_schema_page_map(questions_to_grade: List[Tuple[Path, Dict[str, Any]]]) -> Dict[int, List[int]]:
-    """Extracts question -> 1-indexed page number mapping from question schemas."""
-    page_map: Dict[int, List[int]] = {}
-    for _, q_data in questions_to_grade:
-        q_obj = q_data.get("question", {})
-        q_n = q_obj.get("question_number")
-        p_nums = q_obj.get("page_numbers") or ([q_obj.get("page_number")] if q_obj.get("page_number") else [])
-        if q_n and p_nums:
-            page_map[q_n] = p_nums
-    return page_map
-
-
 async def grade_submission_pipeline(
     *,
     content: bytes,
@@ -291,31 +279,26 @@ async def grade_submission_pipeline(
         questions_to_grade = load_paper_questions(papers_dir, question_number)
         paper_label = papers_dir.name
 
-    page_map = build_schema_page_map(questions_to_grade)
+    page_map: Dict[int, List[int]] = {}
 
     if pdf_doc:
         doc_len = len(pdf_doc)
-        print(f"[MarkWise Slicer] Received PDF with {doc_len} pages for paper '{paper_label}' ({len(questions_to_grade)} questions).")
-        max_q_page = max([max(pages) for pages in page_map.values() if pages], default=0)
-        if doc_len < max_q_page or not page_map:
-            print(f"[MarkWise Slicer] Script length ({doc_len}) differs from schema pages (max {max_q_page}). Triggering AI Visual Indexer...")
-            page_map = await index_pdf_pages_visually(pdf_doc)
-            # Fill any unclaimed continuation pages between consecutive questions (e.g. "Question N continued")
-            claimed = {p for ps in page_map.values() for p in ps}
-            ordered_qs = sorted(
-                ((q, min(ps)) for q, ps in page_map.items() if ps),
-                key=lambda item: item[1],
-            )
-            for idx_q, (q_num, start_p) in enumerate(ordered_qs):
-                next_start = ordered_qs[idx_q + 1][1] if idx_q + 1 < len(ordered_qs) else doc_len + 1
-                for p_gap in range(start_p + 1, next_start):
-                    if p_gap not in claimed:
-                        page_map[q_num].append(p_gap)
-                        claimed.add(p_gap)
-                page_map[q_num] = sorted(set(page_map[q_num]))
-            print(f"[MarkWise Slicer] AI Visual Indexer mapped questions: {page_map}")
-        else:
-            print(f"[MarkWise Slicer] Schema page map applied: {page_map}")
+        print(f"[MarkWise Slicer] Received PDF with {doc_len} pages for paper '{paper_label}' ({len(questions_to_grade)} questions). Running AI Visual Indexer...")
+        page_map = await index_pdf_pages_visually(pdf_doc)
+        # Fill any unclaimed continuation pages between consecutive questions (e.g. "Question N continued")
+        claimed = {p for ps in page_map.values() for p in ps}
+        ordered_qs = sorted(
+            ((q, min(ps)) for q, ps in page_map.items() if ps),
+            key=lambda item: item[1],
+        )
+        for idx_q, (q_num, start_p) in enumerate(ordered_qs):
+            next_start = ordered_qs[idx_q + 1][1] if idx_q + 1 < len(ordered_qs) else doc_len + 1
+            for p_gap in range(start_p + 1, next_start):
+                if p_gap not in claimed:
+                    page_map[q_num].append(p_gap)
+                    claimed.add(p_gap)
+            page_map[q_num] = sorted(set(page_map[q_num]))
+        print(f"[MarkWise Slicer] AI Visual Indexer mapped questions: {page_map}")
 
     t_ink_start = time.perf_counter()
     ink_scores: Optional[Dict[int, float]] = (

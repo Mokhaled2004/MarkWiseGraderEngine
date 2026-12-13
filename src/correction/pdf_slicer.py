@@ -3,17 +3,6 @@ from typing import Dict, List, Optional
 import fitz  # PyMuPDF
 from PIL import Image, ImageChops
 
-# Standard 24-page Pearson Edexcel IAL Statistics S1 layout
-STANDARD_24_PAGE_MAP = {
-    1: [2, 3],
-    2: [4, 5],
-    3: [6, 7, 8, 9],
-    4: [10, 11],
-    5: [12, 13, 14, 15],
-    6: [16, 17, 18, 19],
-    7: [20, 21, 22, 23, 24],
-}
-
 
 def slice_pages_for_question(
     doc: fitz.Document,

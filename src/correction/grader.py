@@ -11,7 +11,6 @@ import httpx
 from src.config import settings
 from src.correction.json_utils import extract_json_object as _extract_json_object
 from src.correction.pdf_slicer import (
-    STANDARD_24_PAGE_MAP,
     render_page_thumbnails,
     slice_pages_as_list,
     slice_pages_for_question,
@@ -146,8 +145,6 @@ async def index_pdf_pages_visually(doc: fitz.Document, dpi: int = 95) -> Dict[in
                 _write_json_cache(_INDEXER_CACHE_DIR, ikey, {str(k): v for k, v in q_to_pages.items()})
                 return q_to_pages
 
-    if len(doc) >= 19:
-        return STANDARD_24_PAGE_MAP
     raise RuntimeError(
         f"Visual Page Indexer failed on {len(doc)}-page PDF; cannot safely map questions."
     )
@@ -544,7 +541,6 @@ __all__ = [
     "INDEXER_MODELS",
     "OPENROUTER_VISION_MODELS",
     "GROQ_VISION_MODELS",
-    "STANDARD_24_PAGE_MAP",
     "slice_pages_for_question",
     "slice_pages_as_list",
     "index_pdf_pages_visually",

@@ -9,7 +9,6 @@ from src.correction.grader import (  # noqa: F401
     INDEXER_MODELS,
     NVIDIA_VISION_MODELS,
     OPENROUTER_VISION_MODELS,
-    STANDARD_24_PAGE_MAP,
     _extract_json_object,
     audit_and_enforce_rubric,
     build_marking_prompt,
