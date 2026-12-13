@@ -417,6 +417,40 @@ async def grade_question_from_image_async(
     )
     stage2_s = round(time.perf_counter() - t_s2, 2)
 
+    # Normalize alternate list keys & retry with escalation model if Gemini omitted parts_grading
+    def _normalize_parts_key(ev: Dict[str, Any]) -> None:
+        if not ev.get("parts_grading"):
+            alt = ev.get("parts") or ev.get("part_evaluations") or ev.get("evaluations")
+            if isinstance(alt, list) and alt:
+                ev["parts_grading"] = alt
+
+    _normalize_parts_key(raw_eval)
+    official_parts_q = (question_data.get("question", question_data) or {}).get("parts") or []
+    if official_parts_q and not raw_eval.get("parts_grading"):
+        expected_labels = [p.get("part_label") for p in official_parts_q]
+        print(f"[MarkWise Grader] Q{q_num}: empty parts_grading (keys={list(raw_eval.keys())}) — targeted retry with escalation model.")
+        empty_retry_prompt = (
+            f"{usr_prompt}\n\n"
+            f"<CORRECTION_NOTICE>\n"
+            f"Your previous response omitted 'parts_grading'. You MUST return a JSON object containing "
+            f"'parts_grading' with ALL {len(expected_labels)} parts: {expected_labels}.\n"
+            f"</CORRECTION_NOTICE>"
+        )
+        retry_eval = await call_vision_async(
+            img_list,
+            empty_retry_prompt,
+            mime_type="image/jpeg",
+            enable_thinking=True,
+            thinking_budget=settings.GEMINI_THINKING_BUDGET,
+            models_override=ESCALATION_MODELS,
+            system_prompt=sys_prompt,
+        )
+        _normalize_parts_key(retry_eval)
+        retry_eval["_token_usage"] = _merge_tokens(
+            raw_eval.get("_token_usage") or {}, retry_eval.get("_token_usage") or {}
+        )
+        raw_eval = retry_eval
+
     # Guard against Stage 2 falsely returning "Not attempted" on a part that Stage 1 transcribed:
     if locked:
         _blank = {"not attempted", "none", "blank", "n/a", "no work", "no work shown", "unattempted", ""}

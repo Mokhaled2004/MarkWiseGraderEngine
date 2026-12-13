@@ -165,6 +165,7 @@ async def gemini_grade_vision(
         "temperature": temperature,
         "topP": 1.0,
         "seed": seed,
+        "maxOutputTokens": 8192,
     }
     if temperature == 0.0:
         gen_config["topK"] = 1
