@@ -114,6 +114,8 @@ def cache_key(images: List[bytes], question_data: Dict[str, Any]) -> str:
 
 
 def _cache_read(key: str) -> Optional[Dict[str, Any]]:
+    if not getattr(settings, "ENABLE_STUDENT_CACHE", False):
+        return None
     path = CACHE_DIR / f"{key}.json"
     if not path.exists():
         return None
@@ -125,6 +127,8 @@ def _cache_read(key: str) -> Optional[Dict[str, Any]]:
 
 
 def _cache_write(key: str, payload: Dict[str, Any]) -> None:
+    if not getattr(settings, "ENABLE_STUDENT_CACHE", False):
+        return
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         tmp = CACHE_DIR / f"{key}.tmp"

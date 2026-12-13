@@ -97,6 +97,8 @@ def _grading_cache_key(
 
 
 def _read_json_cache(cache_dir: Path, key: str) -> Optional[Dict[str, Any]]:
+    if not getattr(settings, "ENABLE_STUDENT_CACHE", False):
+        return None
     p = cache_dir / f"{key}.json"
     if not p.exists():
         return None
@@ -107,6 +109,8 @@ def _read_json_cache(cache_dir: Path, key: str) -> Optional[Dict[str, Any]]:
 
 
 def _write_json_cache(cache_dir: Path, key: str, payload: Dict[str, Any]) -> None:
+    if not getattr(settings, "ENABLE_STUDENT_CACHE", False):
+        return
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
         (cache_dir / f"{key}.json").write_text(

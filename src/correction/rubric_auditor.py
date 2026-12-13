@@ -355,14 +355,17 @@ def audit_and_enforce_rubric(
             if not awrt_m:
                 continue
             awrt_tgt = awrt_m.group(1)
-            # Check student numeric value from reason (`a = 2.59`, `2.5852`, `value 2.59`) or pure ans_detected
+            # Check student numeric value from reason (`2.59 (awrt 2.57)`, `a = 2.59`, `2.5852`) or pure ans_detected
             stu_cand = None
             r_val_m = re.search(
                 r"(?:[a-z]\s*=\s*|value\s*(?:of\s*)?|answer\s*(?:of\s*)?|calculated\s+[a-z]\s+as\s+)(-?\d+(?:\.\d+)?)",
                 r_text,
                 re.IGNORECASE,
             )
-            if r_val_m and r_val_m.group(1) != awrt_tgt:
+            r_paren_m = re.search(r"(-?\d+(?:\.\d+)?)\s*\(\s*awrt\s+", r_text, re.IGNORECASE)
+            if r_paren_m and r_paren_m.group(1) != awrt_tgt:
+                stu_cand = r_paren_m.group(1)
+            elif r_val_m and r_val_m.group(1) != awrt_tgt:
                 stu_cand = r_val_m.group(1)
             elif re.fullmatch(r"[-+]?\d+(?:\.\d+)?", ans_detected):
                 stu_cand = ans_detected
@@ -440,7 +443,7 @@ def audit_and_enforce_rubric(
 
         if overridden_reasons:
             any_part_overridden = True
-            part_eval["examiner_feedback"] = " ".join(overridden_reasons)
+            part_eval["examiner_feedback"] = " ".join(_strip_latex_simple(r) for r in overridden_reasons)
         elif (actual_awarded > 0 or has_locked_work) and _BLANK_PHRASE_RE.search(str(part_eval.get("examiner_feedback", ""))):
             earned_codes = [mp.get("code", "M1") for mp in mark_points if mp.get("awarded")]
             lost_reasons = [f"{mp.get('code', 'M1')}: {mp.get('reason', '')}" for mp in mark_points if not mp.get("awarded")]
@@ -457,6 +460,30 @@ def audit_and_enforce_rubric(
     ))
     eval_result["student_marks_awarded"] = total_q_awarded
     eval_result["total_marks_available"] = total_q_avail
+
+    # Scrub contradictory strengths/pitfalls against final audited part marks
+    lost_labels = {
+        str(p.get("part_label", "")).strip().lower()
+        for p in parts_grading
+        if not p.get("is_correct") and p.get("part_label")
+    }
+    full_labels = {
+        str(p.get("part_label", "")).strip().lower()
+        for p in parts_grading
+        if p.get("is_correct") and p.get("part_label")
+    }
+    if lost_labels and isinstance(eval_result.get("strengths"), list):
+        eval_result["strengths"] = [
+            _strip_latex_simple(s)
+            for s in eval_result["strengths"]
+            if not any(lbl in str(s).lower() for lbl in lost_labels)
+        ]
+    if full_labels and isinstance(eval_result.get("common_pitfalls_observed"), list):
+        eval_result["common_pitfalls_observed"] = [
+            _strip_latex_simple(p_txt)
+            for p_txt in eval_result["common_pitfalls_observed"]
+            if not any(lbl in str(p_txt).lower() for lbl in full_labels)
+        ]
 
     if any_part_overridden or (original_llm_total is not None and total_q_awarded != original_llm_total):
         eval_result["question_feedback"] = (

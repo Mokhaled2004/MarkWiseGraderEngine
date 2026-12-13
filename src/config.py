@@ -74,6 +74,8 @@ class Settings(BaseSettings):
     GEMINI_THINKING_BUDGET: int = int(os.getenv("GEMINI_THINKING_BUDGET", "2048"))
     # Set to 0 to disable client-side RPM throttling on paid tiers
     GEMINI_MAX_RPM: int = int(os.getenv("GEMINI_MAX_RPM", "150"))
+    # Disabled by default so every Re-grade reads, grades, and audits the student PDF fresh
+    ENABLE_STUDENT_CACHE: bool = os.getenv("ENABLE_STUDENT_CACHE", "false").lower() == "true"
     STRICT_GEMINI_ONLY: bool = os.getenv("STRICT_GEMINI_ONLY", "true").lower() == "true"
     
     # API Settings
