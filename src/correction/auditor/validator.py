@@ -73,6 +73,33 @@ def compute_grade_from_boundaries(
     return "U"
 
 
+def calculate_grade(
+    awarded: float,
+    total_available: float,
+    boundaries: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Calculates grade dict compatible with submission_grader & reports."""
+    avail = max(1.0, float(total_available or 75))
+    pct_val = round((float(awarded) / avail) * 100.0, 1)
+    grade = compute_grade_from_boundaries(awarded, avail, boundaries)
+    meta = {
+        "A*": ("Outstanding", "emerald"),
+        "A": ("Distinction", "emerald"),
+        "B": ("Merit", "blue"),
+        "C": ("Solid Pass", "blue"),
+        "D": ("Developing", "amber"),
+        "E": ("Threshold Pass", "amber"),
+        "U": ("Needs Support", "rose"),
+    }
+    title, color = meta.get(grade, ("Needs Support", "rose"))
+    return {
+        "grade": grade,
+        "grade_title": title,
+        "badge_color": color,
+        "percentage": f"{pct_val}%",
+    }
+
+
 def validate_paper_totals(graded_questions: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Recomputes and enforces part -> question -> paper mark sum invariants before report export."""
     total_awarded = 0

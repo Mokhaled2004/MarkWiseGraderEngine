@@ -21,6 +21,7 @@ from src.correction.auditor.math_checks import (
     strip_latex_simple as _strip_latex_simple,
 )
 from src.correction.auditor.validator import (
+    calculate_grade,
     compute_grade_from_boundaries,
     scrub_contradictory_feedback,
     validate_paper_totals,
@@ -175,6 +176,7 @@ def audit_and_enforce_rubric(
 
 __all__ = [
     "audit_and_enforce_rubric",
+    "calculate_grade",
     "check_transcription_arithmetic",
     "compute_grade_from_boundaries",
     "validate_paper_totals",
