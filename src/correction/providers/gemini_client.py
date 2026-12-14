@@ -21,6 +21,7 @@ ESCALATION_MODELS = [
 INDEXER_MODELS = [
     settings.GEMINI_INDEXER_MODEL,
     settings.GEMINI_GRADER_MODEL,
+    settings.GEMINI_ESCALATION_MODEL,
 ]
 
 
@@ -118,25 +119,42 @@ async def gemini_index_pages(
 
         for model in _dedupe_models(INDEXER_MODELS):
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-            try:
-                await _acquire_gemini_rpm_slot()
-                resp = await client.post(url, json=payload, headers={"Content-Type": "application/json"})
-                if resp.status_code != 200:
-                    print(f"[Visual Indexer] {model} HTTP {resp.status_code}: {resp.text[:160]}")
-                    continue
-                raw_json = resp.json()
-                text = _extract_candidate_text(raw_json)
-                data = extract_json_object(text)
-                chunk_map: Dict[int, List[int]] = {q: [] for q in range(1, 12)}
-                for item in data.get("pages", []):
-                    q = item.get("detected_question")
-                    p = item.get("page_number")
-                    if q and isinstance(q, int) and 1 <= q <= 11 and p:
-                        chunk_map[q].append(int(p))
-                return chunk_map
-            except Exception as e:
-                print(f"[Visual Indexer fallback] Model {model} failed: {type(e).__name__}: {e}")
-                continue
+            gen_cfg = dict(payload["generationConfig"])
+            for attempt in range(1, 4):
+                try:
+                    await _acquire_gemini_rpm_slot()
+                    resp = await client.post(
+                        url,
+                        json={"contents": parts, "generationConfig": gen_cfg},
+                        headers={"Content-Type": "application/json"},
+                    )
+                    if resp.status_code == 200:
+                        raw_json = resp.json()
+                        text = _extract_candidate_text(raw_json)
+                        data = extract_json_object(text)
+                        chunk_map: Dict[int, List[int]] = {q: [] for q in range(1, 12)}
+                        for item in data.get("pages", []):
+                            q = item.get("detected_question")
+                            p = item.get("page_number")
+                            if q and isinstance(q, int) and 1 <= q <= 11 and p:
+                                chunk_map[q].append(int(p))
+                        return chunk_map
+
+                    print(f"[Visual Indexer] {model} attempt {attempt}/3 HTTP {resp.status_code}: {resp.text[:160]}")
+                    if resp.status_code == 400 and ("topK" in gen_cfg or "topP" in gen_cfg):
+                        gen_cfg.pop("topK", None)
+                        gen_cfg.pop("topP", None)
+                        continue
+                    if resp.status_code in (429, 500, 502, 503) and attempt < 3:
+                        await asyncio.sleep(1.5 * attempt)
+                        continue
+                    break
+                except Exception as e:
+                    print(f"[Visual Indexer fallback] Model {model} attempt {attempt}/3 failed: {type(e).__name__}: {e}")
+                    if attempt < 3:
+                        await asyncio.sleep(1.5 * attempt)
+                        continue
+                    break
         return None
 
     batches = [
