@@ -508,6 +508,9 @@ async def grade_submission_pipeline(
         },
     }
 
+    from src.correction.golden_rules import enrich_report_with_golden_rules
+    await enrich_report_with_golden_rules(report)
+
     if persist:
         await persist_submission_report(
             report=report,
