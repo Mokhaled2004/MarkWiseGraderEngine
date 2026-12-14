@@ -435,7 +435,8 @@ async def grade_submission_pipeline(
         for p in q.get("common_pitfalls", [])
         if str(p).strip()
     ]
-    grade_info = calculate_grade(total_awarded, total_available, boundaries=grade_boundaries)
+    effective_boundaries = None if question_number is not None else grade_boundaries
+    grade_info = calculate_grade(total_awarded, total_available, boundaries=effective_boundaries)
     failed_questions = sorted(
         q.get("question_number", 0) for q in graded_questions if q.get("is_failed")
     )

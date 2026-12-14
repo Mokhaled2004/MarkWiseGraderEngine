@@ -234,9 +234,14 @@ async def gemini_grade_vision(
                     print(f"[Model Cascade] Rate/quota limit on {model}. Failing over...")
                     break
 
-                if resp.status_code == 400 and "thinkingConfig" in err_text and "thinkingConfig" in gen_config:
-                    gen_config.pop("thinkingConfig", None)
-                    continue
+                if resp.status_code == 400:
+                    if "thinkingConfig" in gen_config:
+                        gen_config.pop("thinkingConfig", None)
+                        continue
+                    if "seed" in gen_config or "topK" in gen_config:
+                        gen_config.pop("seed", None)
+                        gen_config.pop("topK", None)
+                        continue
 
                 if resp.status_code in (503, 500, 502) and attempt < 3:
                     await asyncio.sleep(1.0 * attempt)
