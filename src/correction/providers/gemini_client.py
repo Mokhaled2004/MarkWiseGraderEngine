@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import random
 import time
 from collections import deque
 from typing import Any, Deque, Dict, List, Optional, Tuple, Union
@@ -23,6 +24,11 @@ INDEXER_MODELS = [
     settings.GEMINI_GRADER_MODEL,
     settings.GEMINI_ESCALATION_MODEL,
 ]
+
+
+def _backoff_delay(attempt: int) -> float:
+    """Exponential backoff with jitter for transient 503/429/network retries."""
+    return min(12.0, (2 ** (attempt - 1)) * 1.5 + random.uniform(0.3, 1.2))
 
 
 def _dedupe_models(models: List[str]) -> List[str]:
@@ -120,7 +126,7 @@ async def gemini_index_pages(
         for model in _dedupe_models(INDEXER_MODELS):
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
             gen_cfg = dict(payload["generationConfig"])
-            for attempt in range(1, 4):
+            for attempt in range(1, 5):
                 try:
                     await _acquire_gemini_rpm_slot()
                     resp = await client.post(
@@ -140,19 +146,19 @@ async def gemini_index_pages(
                                 chunk_map[q].append(int(p))
                         return chunk_map
 
-                    print(f"[Visual Indexer] {model} attempt {attempt}/3 HTTP {resp.status_code}: {resp.text[:160]}")
+                    print(f"[Visual Indexer] {model} attempt {attempt}/4 HTTP {resp.status_code}: {resp.text[:160]}")
                     if resp.status_code == 400 and ("topK" in gen_cfg or "topP" in gen_cfg):
                         gen_cfg.pop("topK", None)
                         gen_cfg.pop("topP", None)
                         continue
-                    if resp.status_code in (429, 500, 502, 503) and attempt < 3:
-                        await asyncio.sleep(1.5 * attempt)
+                    if resp.status_code in (429, 500, 502, 503) and attempt < 4:
+                        await asyncio.sleep(_backoff_delay(attempt))
                         continue
                     break
                 except Exception as e:
-                    print(f"[Visual Indexer fallback] Model {model} attempt {attempt}/3 failed: {type(e).__name__}: {e}")
-                    if attempt < 3:
-                        await asyncio.sleep(1.5 * attempt)
+                    print(f"[Visual Indexer fallback] Model {model} attempt {attempt}/4 failed: {type(e).__name__}: {e}")
+                    if attempt < 4:
+                        await asyncio.sleep(_backoff_delay(attempt))
                         continue
                     break
         return None
@@ -223,10 +229,15 @@ async def gemini_grade_vision(
     last_error: Optional[str] = None
     for model in model_list:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-        for attempt in range(1, 4):
+        model_gen_config = dict(gen_config)
+        if "flash-lite" in model.lower():
+            model_gen_config.pop("thinkingConfig", None)
+
+        for attempt in range(1, 5):
+            model_payload = {**payload, "generationConfig": model_gen_config}
             try:
                 await _acquire_gemini_rpm_slot()
-                resp = await client.post(url, json=payload, headers={"Content-Type": "application/json"})
+                resp = await client.post(url, json=model_payload, headers={"Content-Type": "application/json"})
                 if resp.status_code == 200:
                     raw_resp = resp.json()
                     text = _extract_candidate_text(raw_resp)
@@ -243,33 +254,40 @@ async def gemini_grade_vision(
 
                 err_text = resp.text[:200]
                 last_error = f"HTTP {resp.status_code}: {err_text}"
-                print(f"[Gemini retry] Model {model} attempt {attempt}/3 returned HTTP {resp.status_code}: {err_text[:100]}")
+                print(f"[Gemini retry] Model {model} attempt {attempt}/4 returned HTTP {resp.status_code}: {err_text[:100]}")
 
                 if resp.status_code == 429:
-                    if attempt < 3:
-                        await asyncio.sleep(2.0 * attempt)
+                    if attempt < 4:
+                        await asyncio.sleep(_backoff_delay(attempt))
                         continue
                     print(f"[Model Cascade] Rate/quota limit on {model}. Failing over...")
                     break
 
                 if resp.status_code == 400:
-                    if "thinkingConfig" in gen_config:
-                        gen_config.pop("thinkingConfig", None)
+                    if "thinkingConfig" in model_gen_config:
+                        model_gen_config.pop("thinkingConfig", None)
                         continue
-                    if "seed" in gen_config or "topK" in gen_config:
-                        gen_config.pop("seed", None)
-                        gen_config.pop("topK", None)
+                    if "seed" in model_gen_config or "topK" in model_gen_config:
+                        model_gen_config.pop("seed", None)
+                        model_gen_config.pop("topK", None)
                         continue
 
-                if resp.status_code in (503, 500, 502) and attempt < 3:
-                    await asyncio.sleep(1.0 * attempt)
+                if resp.status_code in (503, 500, 502) and attempt < 4:
+                    await asyncio.sleep(_backoff_delay(attempt))
+                    continue
+                break
+            except (json.JSONDecodeError, ValueError) as e:
+                last_error = str(e)
+                print(f"[Gemini retry] Model {model} attempt {attempt}/4 returned invalid JSON: {e}.")
+                if attempt < 4:
+                    await asyncio.sleep(0.8 * attempt)
                     continue
                 break
             except (httpx.TimeoutException, httpx.NetworkError) as e:
                 last_error = str(e)
-                print(f"[Gemini retry] Model {model} attempt {attempt}/3 connection issue: {e}.")
-                if attempt < 3:
-                    await asyncio.sleep(1.0 * attempt)
+                print(f"[Gemini retry] Model {model} attempt {attempt}/4 connection issue: {e}.")
+                if attempt < 4:
+                    await asyncio.sleep(_backoff_delay(attempt))
                     continue
                 break
             except Exception as e:
