@@ -125,7 +125,7 @@ async def gemini_index_pages(
                     await _acquire_gemini_rpm_slot()
                     resp = await client.post(
                         url,
-                        json={"contents": parts, "generationConfig": gen_cfg},
+                        json={"contents": [{"parts": parts}], "generationConfig": gen_cfg},
                         headers={"Content-Type": "application/json"},
                     )
                     if resp.status_code == 200:
