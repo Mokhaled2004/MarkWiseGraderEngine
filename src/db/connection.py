@@ -40,6 +40,11 @@ POSTGRES_MIGRATIONS = [
     "ALTER TABLE student_submissions ADD CONSTRAINT student_submissions_paper_id_fkey FOREIGN KEY (paper_id) REFERENCES exam_papers(id) ON DELETE CASCADE;",
     "ALTER TABLE teacher_cohorts ALTER COLUMN subject_code TYPE VARCHAR(100);",
     "INSERT INTO users (id, email, full_name, role, auth_provider, credits, last_credit_reset, created_at, updated_at) VALUES ('usr_teacher_default', 'teacher@markwise.ai', 'MarkWise Teacher', 'teacher', 'email', 250, NOW(), NOW(), NOW()) ON CONFLICT (id) DO NOTHING;",
+    "CREATE TABLE IF NOT EXISTS grading_jobs (id VARCHAR(64) PRIMARY KEY, status VARCHAR(20) NOT NULL DEFAULT 'queued', payload_json JSONB NOT NULL, file_bytes BYTEA, result_json JSONB, error_text TEXT, attempts INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP WITHOUT TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL, started_at TIMESTAMP WITHOUT TIME ZONE, finished_at TIMESTAMP WITHOUT TIME ZONE);",
+    "CREATE INDEX IF NOT EXISTS ix_grading_jobs_status_created ON grading_jobs(status, created_at);",
+    "CREATE INDEX IF NOT EXISTS ix_student_submissions_user_created ON student_submissions(user_id, created_at DESC);",
+    "CREATE INDEX IF NOT EXISTS ix_student_submissions_paper_id ON student_submissions(paper_id);",
+    "CREATE INDEX IF NOT EXISTS ix_mistake_resolutions_user_id ON mistake_resolutions(user_id);",
 ]
 
 async def apply_migrations(conn):
@@ -75,6 +80,8 @@ def build_engine(db_url: str):
         db_url,
         echo=False,
         connect_args=connect_args,
+        pool_size=15,
+        max_overflow=30,
         pool_pre_ping=True,
         pool_recycle=300,
     )

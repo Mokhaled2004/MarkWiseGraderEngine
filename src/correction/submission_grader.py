@@ -70,6 +70,7 @@ def resolve_paper_dir(
 def load_paper_questions(
     papers_dir: Path,
     question_number: Optional[int],
+    question_numbers: Optional[List[int]] = None,
 ) -> List[Tuple[Path, Dict[str, Any]]]:
     """Loads sorted question rubric JSONs from the target paper directory."""
     available_q_files = sorted(
@@ -81,13 +82,14 @@ def load_paper_questions(
             status_code=404, detail=f"No ingested question rubrics found for paper {papers_dir.name}."
         )
 
+    target_set = set(question_numbers) if question_numbers else ({question_number} if question_number is not None else None)
     questions_to_grade: List[Tuple[Path, Dict[str, Any]]] = []
     for q_file in available_q_files:
         try:
             with open(q_file, "r", encoding="utf-8") as f:
                 q_data = json.load(f)
                 q_num = q_data.get("question", {}).get("question_number")
-                if question_number is None or q_num == question_number:
+                if target_set is None or q_num in target_set:
                     questions_to_grade.append((q_file, q_data))
         except Exception:
             continue
@@ -95,7 +97,7 @@ def load_paper_questions(
     if not questions_to_grade:
         raise HTTPException(
             status_code=404,
-            detail=f"Question #{question_number} mark scheme not found in {papers_dir.name}.",
+            detail=f"Selected question(s) mark scheme not found in {papers_dir.name}.",
         )
     return questions_to_grade
 
@@ -106,9 +108,12 @@ async def load_paper_questions_from_db(
     paper_title: Optional[str],
     paper_code: str,
     question_number: Optional[int],
+    question_numbers: Optional[List[int]] = None,
 ) -> Tuple[str, List[Tuple[Path, Dict[str, Any]]]]:
     """Loads ingested question rubrics and mark schemes from PostgreSQL (with 5-min in-memory cache)."""
-    cache_k = f"{paper_id or ''}|{paper_title or ''}|{paper_code or ''}|{question_number if question_number is not None else 'all'}"
+    target_nums = sorted(set(question_numbers)) if question_numbers else ([question_number] if question_number is not None else None)
+    q_key = ",".join(map(str, target_nums)) if target_nums else "all"
+    cache_k = f"{paper_id or ''}|{paper_title or ''}|{paper_code or ''}|{q_key}"
     cached_entry = _PAPER_RUBRIC_CACHE.get(cache_k)
     if cached_entry and (time.monotonic() - cached_entry[0]) < 300.0:
         return cached_entry[1], cached_entry[2]
@@ -140,8 +145,8 @@ async def load_paper_questions_from_db(
         return "", []
 
     q_stmt = select(Question).where(Question.paper_id == paper.id).order_by(Question.number)
-    if question_number is not None:
-        q_stmt = q_stmt.where(Question.number == question_number)
+    if target_nums:
+        q_stmt = q_stmt.where(Question.number.in_(target_nums))
     q_res = await db.execute(q_stmt)
     questions = q_res.scalars().all()
     if not questions:
@@ -239,6 +244,7 @@ async def grade_submission_pipeline(
     paper_title: Optional[str],
     candidate_number: Optional[str],
     question_number: Optional[int],
+    question_numbers: Optional[List[int]] = None,
     persist: bool = True,
     grade_boundaries: Optional[Dict[str, Any]] = None,
     current_user: Optional[User],
@@ -264,7 +270,7 @@ async def grade_submission_pipeline(
 
     if db is not None:
         db_paper_id, questions_to_grade = await load_paper_questions_from_db(
-            db, paper_id, paper_title, paper_code, question_number
+            db, paper_id, paper_title, paper_code, question_number, question_numbers
         )
         if db_paper_id:
             paper_label = db_paper_id
@@ -276,7 +282,7 @@ async def grade_submission_pipeline(
 
     if not questions_to_grade:
         papers_dir = resolve_paper_dir(paper_id, paper_title, paper_code)
-        questions_to_grade = load_paper_questions(papers_dir, question_number)
+        questions_to_grade = load_paper_questions(papers_dir, question_number, question_numbers)
         paper_label = papers_dir.name
 
     page_map: Dict[int, List[int]] = {}
@@ -320,14 +326,16 @@ async def grade_submission_pipeline(
             pages_to_slice = filter_pages_with_ink(mapped_pages, ink_scores)
             q_pages = pages_to_slice if pages_to_slice else mapped_pages
             part_labels = [str(p.get("part_label", "")) for p in q_info.get("parts", [])]
-            blank_parts = detect_blank_parts(pdf_doc, pages_to_slice, part_labels, ink_scores)
+            blank_parts = await asyncio.to_thread(
+                detect_blank_parts, pdf_doc, pages_to_slice, part_labels, ink_scores
+            )
             skipped = [p for p in mapped_pages if p not in pages_to_slice]
             print(
                 f"[MarkWise Grader] Q{q_num} -> Slicing pages {pages_to_slice}"
                 f"{f' (skipped blank {skipped})' if skipped else ''}"
                 f"{f' (blank parts {blank_parts})' if blank_parts else ''}"
             )
-            q_img = slice_pages_as_list(pdf_doc, pages_to_slice, dpi=180)
+            q_img = await asyncio.to_thread(slice_pages_as_list, pdf_doc, pages_to_slice, 180)
         elif fallback_images:
             q_pages = [min(q_idx + 1, len(fallback_images))]
             q_img = fallback_images[min(q_idx, len(fallback_images) - 1)]
@@ -435,7 +443,8 @@ async def grade_submission_pipeline(
         for p in q.get("common_pitfalls", [])
         if str(p).strip()
     ]
-    effective_boundaries = None if question_number is not None else grade_boundaries
+    is_partial_scope = question_number is not None or bool(question_numbers)
+    effective_boundaries = None if is_partial_scope else grade_boundaries
     grade_info = calculate_grade(total_awarded, total_available, boundaries=effective_boundaries)
     failed_questions = sorted(
         q.get("question_number", 0) for q in graded_questions if q.get("is_failed")
@@ -569,6 +578,7 @@ async def persist_submission_report(
         await db.rollback()
         print(f"[DB Warning] Could not persist submission to Neon DB: {e}")
 
-    out_file = REPORTS_DIR / f"{student_name.replace(' ', '_')}_{submission_id[:8]}.json"
-    with open(out_file, "w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2)
+    if getattr(settings, "SAVE_LOCAL_JSON_REPORTS", False):
+        out_file = REPORTS_DIR / f"{student_name.replace(' ', '_')}_{submission_id[:8]}.json"
+        with open(out_file, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2)

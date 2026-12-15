@@ -3,14 +3,19 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from src.config import settings
 from src.db.connection import init_db
+from src.correction.job_queue import start_worker_pool, stop_worker_pool
 from src.api.routes.corrections import router as corrections_router
 from src.api.routes.classified import router as classified_router
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup: ensure tables exist
+    # Startup: ensure tables exist and launch Neon Postgres grading workers
     await init_db()
-    yield
+    await start_worker_pool()
+    try:
+        yield
+    finally:
+        await stop_worker_pool()
 
 app = FastAPI(
     title=settings.PROJECT_NAME,

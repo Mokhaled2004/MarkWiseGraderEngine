@@ -1,7 +1,7 @@
 import io
 import json
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
@@ -180,6 +180,7 @@ async def grade_submission(
     paper_title: Optional[str] = Form(None),
     candidate_number: Optional[str] = Form("1042"),
     question_number: Optional[int] = Form(None),
+    question_numbers: Optional[str] = Form(None),
     persist: bool = Form(True),
     grade_boundaries: Optional[str] = Form(None),
     current_user: Optional[User] = Depends(get_optional_current_user),
@@ -211,6 +212,12 @@ async def grade_submission(
         except Exception:
             parsed_boundaries = None
 
+    parsed_q_nums: Optional[List[int]] = None
+    if question_numbers:
+        nums = [int(x.strip()) for x in question_numbers.split(",") if x.strip().isdigit()]
+        if nums:
+            parsed_q_nums = sorted(set(nums))
+
     return await grade_submission_pipeline(
         content=content,
         filename=(file.filename or "").lower(),
@@ -220,8 +227,86 @@ async def grade_submission(
         paper_title=paper_title,
         candidate_number=candidate_number,
         question_number=question_number,
+        question_numbers=parsed_q_nums,
         persist=persist,
         grade_boundaries=parsed_boundaries,
         current_user=current_user,
         db=db,
     )
+
+
+@router.post("/grade-submission/enqueue", status_code=202)
+async def enqueue_grade_submission(
+    file: UploadFile = File(...),
+    student_name: str = Form("Candidate #1"),
+    paper_code: str = Form("WST01"),
+    paper_id: Optional[str] = Form(None),
+    paper_title: Optional[str] = Form(None),
+    candidate_number: Optional[str] = Form("1042"),
+    question_number: Optional[int] = Form(None),
+    question_numbers: Optional[str] = Form(None),
+    persist: bool = Form(True),
+    grade_boundaries: Optional[str] = Form(None),
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Non-blocking async enqueue: returns 202 Accepted + job_id immediately."""
+    from src.correction.job_queue import enqueue_grading_job
+
+    if current_user:
+        if refresh_user_credits_if_needed(current_user):
+            await db.commit()
+            await db.refresh(current_user)
+        if current_user.credits <= 0:
+            raise HTTPException(
+                status_code=402,
+                detail="You have used all 10 free daily credits. Your credits refresh automatically every 24 hours at midnight.",
+            )
+        student_name = current_user.full_name or student_name
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Empty file uploaded")
+
+    parsed_boundaries = None
+    if grade_boundaries:
+        try:
+            loaded = json.loads(grade_boundaries)
+            if isinstance(loaded, dict):
+                parsed_boundaries = loaded
+        except Exception:
+            parsed_boundaries = None
+
+    parsed_q_nums: Optional[List[int]] = None
+    if question_numbers:
+        nums = [int(x.strip()) for x in question_numbers.split(",") if x.strip().isdigit()]
+        if nums:
+            parsed_q_nums = sorted(set(nums))
+
+    return await enqueue_grading_job(
+        file_bytes=content,
+        payload={
+            "filename": (file.filename or "script.pdf").lower(),
+            "student_name": student_name,
+            "paper_code": paper_code,
+            "paper_id": paper_id,
+            "paper_title": paper_title,
+            "candidate_number": candidate_number,
+            "question_number": question_number,
+            "question_numbers": parsed_q_nums,
+            "persist": persist,
+            "grade_boundaries": parsed_boundaries,
+            "user_id": current_user.id if current_user else None,
+        },
+    )
+
+
+@router.get("/jobs/{job_id}")
+async def get_grade_job_status(job_id: str):
+    """Fast poll endpoint for queued grading jobs."""
+    from src.correction.job_queue import get_grading_job
+
+    job = await get_grading_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Grading job not found")
+    return job

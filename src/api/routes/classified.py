@@ -1,3 +1,4 @@
+import base64
 import json
 from typing import List, Optional
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
@@ -23,6 +24,37 @@ async def match_and_grade_classified_submission(
     """Classified multi-image / PDF auto-matcher and grader."""
     return await match_and_grade_classified(
         files=files, subject_code=subject_code, cached_questions=cached_questions, db=db
+    )
+
+
+@router.post("/match-and-grade/enqueue", status_code=202)
+async def enqueue_classified_submission(
+    files: List[UploadFile] = File(...),
+    subject_code: str = Form("WST01"),
+    cached_questions: Optional[str] = Form(None),
+):
+    """Non-blocking async enqueue for classified grading; returns 202 + job_id."""
+    from src.correction.job_queue import enqueue_grading_job
+
+    serialized_files = []
+    for f in files:
+        raw = await f.read()
+        if not raw:
+            continue
+        serialized_files.append({
+            "filename": f.filename or "classified.png",
+            "b64": base64.b64encode(raw).decode("ascii"),
+        })
+    if not serialized_files:
+        raise HTTPException(status_code=400, detail="No non-empty files uploaded.")
+
+    return await enqueue_grading_job(
+        file_bytes=json.dumps(serialized_files).encode("utf-8"),
+        payload={
+            "job_type": "classified",
+            "subject_code": subject_code,
+            "cached_questions": cached_questions,
+        },
     )
 
 

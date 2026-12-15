@@ -74,6 +74,10 @@ class Settings(BaseSettings):
     GEMINI_THINKING_BUDGET: int = int(os.getenv("GEMINI_THINKING_BUDGET", "2048"))
     # Set to 0 to disable client-side RPM throttling on paid tiers
     GEMINI_MAX_RPM: int = int(os.getenv("GEMINI_MAX_RPM", "150"))
+    # Concurrent AI vision calls per worker process & concurrent queued papers
+    VISION_MAX_CONCURRENCY: int = int(os.getenv("VISION_MAX_CONCURRENCY", "15"))
+    GRADER_WORKER_CONCURRENCY: int = int(os.getenv("GRADER_WORKER_CONCURRENCY", "4"))
+    SAVE_LOCAL_JSON_REPORTS: bool = os.getenv("SAVE_LOCAL_JSON_REPORTS", "false").lower() == "true"
     # Disabled by default so every Re-grade reads, grades, and audits the student PDF fresh
     ENABLE_STUDENT_CACHE: bool = os.getenv("ENABLE_STUDENT_CACHE", "false").lower() == "true"
     # Blind OCR consensus passes (default 2, up to 3 on disagreements/arithmetic alerts)

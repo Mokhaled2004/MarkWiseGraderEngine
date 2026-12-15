@@ -62,7 +62,7 @@ _VISION_SEMAPHORE: Optional[asyncio.Semaphore] = None
 def _get_vision_semaphore() -> asyncio.Semaphore:
     global _VISION_SEMAPHORE
     if _VISION_SEMAPHORE is None:
-        _VISION_SEMAPHORE = asyncio.Semaphore(5)
+        _VISION_SEMAPHORE = asyncio.Semaphore(max(1, int(getattr(settings, "VISION_MAX_CONCURRENCY", 15))))
     return _VISION_SEMAPHORE
 
 
@@ -129,7 +129,7 @@ async def index_pdf_pages_visually(doc: fitz.Document, dpi: int = 95) -> Dict[in
     if cached_map:
         return {int(k): list(v) for k, v in cached_map.items()}
 
-    thumbs = render_page_thumbnails(doc, dpi=dpi, max_width=560)
+    thumbs = await asyncio.to_thread(render_page_thumbnails, doc, dpi=dpi, max_width=560)
     prompt = build_indexer_prompt()
 
     indexers = (
