@@ -20,49 +20,86 @@ def _build_page_map(data: Dict[str, Any]) -> Dict[int, List[int]]:
     return q_to_pages
 
 
+async def _nvidia_index_chunk(
+    client: httpx.AsyncClient,
+    nv_key: str,
+    nv_model: str,
+    thumbs_slice: List[bytes],
+    start_page_num: int,
+    prompt: str,
+) -> Optional[Dict[int, List[int]]]:
+    nv_parts: List[Dict[str, Any]] = []
+    for offset, t in enumerate(thumbs_slice):
+        b64 = base64.b64encode(t).decode("utf-8")
+        nv_parts.append({"type": "text", "text": f"--- PAGE {start_page_num + offset} ---"})
+        nv_parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+    nv_parts.append({"type": "text", "text": prompt})
+
+    nv_resp = await client.post(
+        "https://integrate.api.nvidia.com/v1/chat/completions",
+        json={
+            "model": nv_model,
+            "messages": [{"role": "user", "content": nv_parts}],
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "seed": 42,
+            "max_tokens": 2048,
+            "chat_template_kwargs": {"enable_thinking": False},
+        },
+        headers={
+            "Authorization": f"Bearer {nv_key}",
+            "Content-Type": "application/json",
+        },
+    )
+    if nv_resp.status_code != 200:
+        print(f"[Visual Indexer NVIDIA] {nv_model} HTTP {nv_resp.status_code}: {nv_resp.text[:140]}")
+        return None
+    nv_text = (nv_resp.json().get("choices") or [{}])[0].get("message", {}).get("content")
+    if not nv_text or not str(nv_text).strip():
+        return None
+    return _build_page_map(extract_json_object(str(nv_text)))
+
+
 async def nvidia_index_pages(
     client: httpx.AsyncClient,
     thumbs: List[bytes],
     prompt: str,
 ) -> Optional[Dict[int, List[int]]]:
-    """Indexes PDF page thumbnails using NVIDIA NIM Vision API."""
+    """Indexes PDF page thumbnails using NVIDIA NIM Vision API (chunks >6 pages to avoid HTTP 422)."""
     nv_key = getattr(settings, "NVIDIA_API_KEY", "")
     if not nv_key or getattr(settings, "DISABLE_NVIDIA", False):
         return None
 
-    nv_parts: List[Dict[str, Any]] = []
-    for i, t in enumerate(thumbs):
-        b64 = base64.b64encode(t).decode("utf-8")
-        nv_parts.append({"type": "text", "text": f"--- PAGE {i+1} ---"})
-        nv_parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
-    nv_parts.append({"type": "text", "text": prompt})
-
+    chunk_size = 6
     for nv_model in NVIDIA_VISION_MODELS:
         try:
-            print(f"[Visual Indexer NVIDIA] Indexing with {nv_model}...")
-            nv_resp = await client.post(
-                "https://integrate.api.nvidia.com/v1/chat/completions",
-                json={
-                    "model": nv_model,
-                    "messages": [{"role": "user", "content": nv_parts}],
-                    "temperature": 0.0,
-                    "top_p": 1.0,
-                    "seed": 42,
-                    "max_tokens": 2048,
-                    "chat_template_kwargs": {"enable_thinking": False},
-                },
-                headers={
-                    "Authorization": f"Bearer {nv_key}",
-                    "Content-Type": "application/json",
-                },
+            print(f"[Visual Indexer NVIDIA] Indexing {len(thumbs)} page(s) with {nv_model}...")
+            if len(thumbs) <= chunk_size:
+                res = await _nvidia_index_chunk(client, nv_key, nv_model, thumbs, 1, prompt)
+                if res is not None:
+                    return res
+                continue
+
+            merged: Dict[int, List[int]] = {q: [] for q in range(1, 12)}
+            batches = [
+                (start_idx + 1, thumbs[start_idx : start_idx + chunk_size])
+                for start_idx in range(0, len(thumbs), chunk_size)
+            ]
+            results = await asyncio.gather(
+                *(
+                    _nvidia_index_chunk(client, nv_key, nv_model, batch, start_p, prompt)
+                    for start_p, batch in batches
+                )
             )
-            if nv_resp.status_code != 200:
-                print(f"[Visual Indexer NVIDIA] {nv_model} HTTP {nv_resp.status_code}: {nv_resp.text[:140]}")
-                continue
-            nv_text = (nv_resp.json().get("choices") or [{}])[0].get("message", {}).get("content")
-            if not nv_text or not str(nv_text).strip():
-                continue
-            return _build_page_map(extract_json_object(str(nv_text)))
+            any_ok = False
+            for chunk_res in results:
+                if chunk_res is None:
+                    continue
+                any_ok = True
+                for q, pages in chunk_res.items():
+                    merged.setdefault(q, []).extend(pages)
+            if any_ok:
+                return {q: sorted(set(ps)) for q, ps in merged.items()}
         except Exception as ne:
             print(f"[Visual Indexer NVIDIA] {nv_model} failed: {ne}")
             continue

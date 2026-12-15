@@ -256,8 +256,8 @@ async def _process_job(job: Dict[str, Any]) -> None:
         await _mark_job_completed(job_id, report)
         logger.info(f"[JobQueue] Completed {job_type} grading job {job_id}")
     except Exception as exc:
-        logger.error(f"[JobQueue] Grading job {job_id} ({job_type}) failed: {exc}")
-        await _mark_job_failed(job_id, "Grading could not be completed right now. Please try again.")
+        logger.exception(f"[JobQueue] Grading job {job_id} ({job_type}) failed: {exc}")
+        await _mark_job_failed(job_id, f"{type(exc).__name__}: {str(exc)[:300]}")
 
 
 async def _worker_loop(worker_idx: int, stop_event: asyncio.Event) -> None:

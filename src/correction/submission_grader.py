@@ -307,9 +307,14 @@ async def grade_submission_pipeline(
         print(f"[MarkWise Slicer] AI Visual Indexer mapped questions: {page_map}")
 
     t_ink_start = time.perf_counter()
-    ink_scores: Optional[Dict[int, float]] = (
-        await asyncio.to_thread(compute_page_ink_scores, pdf_doc) if pdf_doc else None
-    )
+    pdf_lock = asyncio.Lock()
+    if pdf_doc:
+        async with pdf_lock:
+            ink_scores: Optional[Dict[int, float]] = await asyncio.to_thread(
+                compute_page_ink_scores, pdf_doc
+            )
+    else:
+        ink_scores = None
     ink_filter_s = round(time.perf_counter() - t_ink_start, 2)
 
     async def grade_single_question(q_data: Dict[str, Any], q_idx: int) -> Dict[str, Any]:
@@ -326,16 +331,18 @@ async def grade_submission_pipeline(
             pages_to_slice = filter_pages_with_ink(mapped_pages, ink_scores)
             q_pages = pages_to_slice if pages_to_slice else mapped_pages
             part_labels = [str(p.get("part_label", "")) for p in q_info.get("parts", [])]
-            blank_parts = await asyncio.to_thread(
-                detect_blank_parts, pdf_doc, pages_to_slice, part_labels, ink_scores
-            )
+            async with pdf_lock:
+                blank_parts = await asyncio.to_thread(
+                    detect_blank_parts, pdf_doc, pages_to_slice, part_labels, ink_scores
+                )
             skipped = [p for p in mapped_pages if p not in pages_to_slice]
             print(
                 f"[MarkWise Grader] Q{q_num} -> Slicing pages {pages_to_slice}"
                 f"{f' (skipped blank {skipped})' if skipped else ''}"
                 f"{f' (blank parts {blank_parts})' if blank_parts else ''}"
             )
-            q_img = await asyncio.to_thread(slice_pages_as_list, pdf_doc, pages_to_slice, 180)
+            async with pdf_lock:
+                q_img = await asyncio.to_thread(slice_pages_as_list, pdf_doc, pages_to_slice, 180)
         elif fallback_images:
             q_pages = [min(q_idx + 1, len(fallback_images))]
             q_img = fallback_images[min(q_idx, len(fallback_images) - 1)]

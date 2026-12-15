@@ -6,7 +6,7 @@ import time
 from typing import Any, Dict, List, Tuple
 
 from src.config import settings
-from src.correction.grader import grade_question_vision
+from src.correction.grader import call_vision_async
 
 _SYSTEM_PROMPT = (
     "You are a concise Edexcel IAL Mathematics/Statistics examiner coach. "
@@ -84,18 +84,20 @@ async def enrich_report_with_golden_rules(report: Dict[str, Any]) -> None:
 
     t0 = time.perf_counter()
     try:
+        gemini_disabled = bool(getattr(settings, "DISABLE_GEMINI", False))
         cheapest_models = [settings.GEMINI_GRADER_MODEL, "gemini-3-flash-preview"]
         result = await asyncio.wait_for(
-            grade_question_vision(
+            call_vision_async(
                 images=[],
                 prompt=prompt,
                 enable_thinking=False,
                 thinking_budget=0,
                 temperature=0.2,
+                prefer_gemini=not gemini_disabled,
                 system_prompt=_SYSTEM_PROMPT,
                 models_override=cheapest_models,
             ),
-            timeout=25.0,
+            timeout=60.0 if gemini_disabled else 25.0,
         )
         rules_map = result.get("golden_rules") if isinstance(result, dict) else None
         if not isinstance(rules_map, dict):
