@@ -18,22 +18,21 @@ from src.correction.providers.health_router import (
 
 GRADER_MODELS = [
     settings.GEMINI_GRADER_MODEL,
-    "gemini-3.8-flash",
+    "gemini-3-flash-preview",
     "gemini-3.5-flash",
-    "gemini-3.1-flash-lite",
 ]
 
 ESCALATION_MODELS = [
     settings.GEMINI_ESCALATION_MODEL,
-    "gemini-3.8-flash",
-    settings.GEMINI_GRADER_MODEL,
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash",
 ]
 
 INDEXER_MODELS = [
     settings.GEMINI_INDEXER_MODEL,
-    settings.GEMINI_GRADER_MODEL,
+    "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
-    "gemini-3.8-flash",
+    "gemini-3-flash-preview",
 ]
 
 
@@ -341,7 +340,7 @@ async def smoke_test_gemini_model(models: Optional[List[str]] = None) -> bool:
     if not api_key or getattr(settings, "DISABLE_GEMINI", False):
         return False
 
-    candidates = _dedupe_models(models or [settings.GEMINI_GRADER_MODEL, "gemini-3.8-flash"])
+    candidates = _dedupe_models(models or [settings.GEMINI_GRADER_MODEL, "gemini-3-flash-preview", "gemini-3.5-flash"])
     async with httpx.AsyncClient(timeout=10.0) as client:
         for model in candidates:
             req_key = pick_gemini_api_key(api_key)
