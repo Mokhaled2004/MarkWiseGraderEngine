@@ -20,6 +20,7 @@ from src.correction.prompt_builder import (
     build_marking_messages,
     build_marking_prompt,
 )
+from src.correction.subjects import get_subject_adapter
 from src.correction.rubric_auditor import (
     audit_and_enforce_rubric,
     calculate_grade,
@@ -119,7 +120,12 @@ def _write_json_cache(cache_dir: Path, key: str, payload: Dict[str, Any]) -> Non
         pass
 
 
-async def index_pdf_pages_visually(doc: fitz.Document, dpi: int = 95) -> Dict[int, List[int]]:
+async def index_pdf_pages_visually(
+    doc: fitz.Document,
+    dpi: int = 95,
+    subject_code: str = "WST01",
+    unit_code: str = "",
+) -> Dict[int, List[int]]:
     """
     AI Visual Indexer orchestrator: renders page thumbnails (cached by PDF hash) and
     routes across Gemini (pinned when STRICT_GEMINI_ONLY=true) or fallback providers.
@@ -130,7 +136,9 @@ async def index_pdf_pages_visually(doc: fitz.Document, dpi: int = 95) -> Dict[in
         return {int(k): list(v) for k, v in cached_map.items()}
 
     thumbs = await asyncio.to_thread(render_page_thumbnails, doc, dpi=dpi, max_width=560)
-    prompt = build_indexer_prompt()
+    adapter = get_subject_adapter(subject_code, unit_code)
+    assets = adapter.load_assets(subject_code, unit_code)
+    prompt = adapter.build_indexer_prompt(assets)
 
     indexers = (
         (gemini_index_pages,)
@@ -388,10 +396,18 @@ async def grade_question_from_image_async(
                 },
             }
 
+    paper_meta = question_data.get("paper", {}) if isinstance(question_data, dict) else {}
+    sub_code = str(paper_meta.get("subject_code") or "WST01")
+    unit_code = str(paper_meta.get("unit_code") or sub_code)
+    adapter = get_subject_adapter(sub_code, unit_code)
+    assets = adapter.load_assets(sub_code, unit_code)
+    if adapter.requires_vision(question_data):
+        attach_images = True
+
     escalate_pro = _needs_pro_escalation(question_data, t.disputed, arithmetic_warnings)
     stage2_models = ESCALATION_MODELS if escalate_pro else GRADER_MODELS
     print(
-        f"[MarkWise Grader] Q{q_num}: marking "
+        f"[MarkWise Grader] Q{q_num} [{adapter.subject_family}]: marking "
         f"{'WITH page images' if attach_images else 'TEXT-ONLY'} "
         f"[{'PRO-ESCALATED' if escalate_pro else 'FLASH-THINKING'}] "
         f"(transcription {'cached' if t.from_cache else f'{t.passes_run} pass(es)'}"
@@ -399,8 +415,9 @@ async def grade_question_from_image_async(
         f"{', arithmetic alerts ' + str(len(arithmetic_warnings)) if arithmetic_warnings else ''})."
     )
 
-    sys_prompt, usr_prompt = build_marking_messages(
+    sys_prompt, usr_prompt = adapter.build_marking_messages(
         question_data,
+        assets,
         locked_transcription=locked,
         arithmetic_warnings=arithmetic_warnings,
         disputed_readings=t.disputed,

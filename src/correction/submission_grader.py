@@ -290,7 +290,7 @@ async def grade_submission_pipeline(
     if pdf_doc:
         doc_len = len(pdf_doc)
         print(f"[MarkWise Slicer] Received PDF with {doc_len} pages for paper '{paper_label}' ({len(questions_to_grade)} questions). Running AI Visual Indexer...")
-        page_map = await index_pdf_pages_visually(pdf_doc)
+        page_map = await index_pdf_pages_visually(pdf_doc, subject_code=paper_code)
         # Fill any unclaimed continuation pages between consecutive questions (e.g. "Question N continued")
         claimed = {p for ps in page_map.values() for p in ps}
         ordered_qs = sorted(

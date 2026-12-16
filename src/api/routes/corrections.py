@@ -176,6 +176,7 @@ async def grade_submission(
     file: UploadFile = File(...),
     student_name: str = Form("Candidate #1"),
     paper_code: str = Form("WST01"),
+    subject_code: Optional[str] = Form(None),
     paper_id: Optional[str] = Form(None),
     paper_title: Optional[str] = Form(None),
     candidate_number: Optional[str] = Form("1042"),
@@ -183,6 +184,8 @@ async def grade_submission(
     question_numbers: Optional[str] = Form(None),
     persist: bool = Form(True),
     grade_boundaries: Optional[str] = Form(None),
+    is_batch: bool = Form(False),
+    batch: bool = Form(False),
     current_user: Optional[User] = Depends(get_optional_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -240,6 +243,7 @@ async def enqueue_grade_submission(
     file: UploadFile = File(...),
     student_name: str = Form("Candidate #1"),
     paper_code: str = Form("WST01"),
+    subject_code: Optional[str] = Form(None),
     paper_id: Optional[str] = Form(None),
     paper_title: Optional[str] = Form(None),
     candidate_number: Optional[str] = Form("1042"),
@@ -247,6 +251,8 @@ async def enqueue_grade_submission(
     question_numbers: Optional[str] = Form(None),
     persist: bool = Form(True),
     grade_boundaries: Optional[str] = Form(None),
+    is_batch: bool = Form(False),
+    batch: bool = Form(False),
     current_user: Optional[User] = Depends(get_optional_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -283,30 +289,129 @@ async def enqueue_grade_submission(
         if nums:
             parsed_q_nums = sorted(set(nums))
 
-    return await enqueue_grading_job(
-        file_bytes=content,
-        payload={
-            "filename": (file.filename or "script.pdf").lower(),
-            "student_name": student_name,
-            "paper_code": paper_code,
-            "paper_id": paper_id,
-            "paper_title": paper_title,
-            "candidate_number": candidate_number,
-            "question_number": question_number,
-            "question_numbers": parsed_q_nums,
-            "persist": persist,
-            "grade_boundaries": parsed_boundaries,
-            "user_id": current_user.id if current_user else None,
-        },
-    )
+    payload = {
+        "filename": (file.filename or "script.pdf").lower(),
+        "student_name": student_name,
+        "paper_code": paper_code,
+        "subject_code": subject_code or paper_code,
+        "paper_id": paper_id,
+        "paper_title": paper_title,
+        "candidate_number": candidate_number,
+        "question_number": question_number,
+        "question_numbers": parsed_q_nums,
+        "persist": persist,
+        "grade_boundaries": parsed_boundaries,
+        "user_id": current_user.id if current_user else None,
+        "is_batch": bool(is_batch or batch),
+    }
+
+    if is_batch or batch:
+        from src.correction.google_batch_service import enqueue_google_batch_job
+        return await enqueue_google_batch_job(file_bytes=content, payload=payload)
+
+    return await enqueue_grading_job(file_bytes=content, payload=payload)
 
 
 @router.get("/jobs/{job_id}")
-async def get_grade_job_status(job_id: str):
+async def get_grade_job_status(job_id: str, refresh: bool = False):
     """Fast poll endpoint for queued grading jobs."""
     from src.correction.job_queue import get_grading_job
 
-    job = await get_grading_job(job_id)
+    job = await get_grading_job(job_id, refresh=refresh)
     if not job:
         raise HTTPException(status_code=404, detail="Grading job not found")
     return job
+
+
+@router.post("/jobs/{job_id}/cancel")
+async def cancel_grade_job(job_id: str):
+    """Cancels a queued Neon grading job or an active Google Batch job."""
+    from src.correction.job_queue import cancel_grading_job
+
+    cancelled = await cancel_grading_job(job_id)
+    if not cancelled:
+        raise HTTPException(status_code=404, detail="Active grading job not found")
+    return cancelled
+
+
+@router.post("/batch/enqueue", status_code=202)
+async def enqueue_batch_grading(
+    files: List[UploadFile] = File(...),
+    paper_code: str = Form("WST01"),
+    subject_code: Optional[str] = Form(None),
+    paper_id: Optional[str] = Form(None),
+    paper_title: Optional[str] = Form(None),
+    student_names: Optional[str] = Form(None),
+    grade_boundaries: Optional[str] = Form(None),
+    persist: bool = Form(True),
+):
+    """Enqueues multiple student scripts into a low-priority background batch (priority=10)."""
+    import uuid
+    from src.correction.job_queue import enqueue_grading_job
+
+    if not files:
+        raise HTTPException(status_code=400, detail="At least one script file is required.")
+
+    names_list: List[str] = []
+    if student_names:
+        try:
+            parsed_names = json.loads(student_names)
+            if isinstance(parsed_names, list):
+                names_list = [str(n) for n in parsed_names]
+        except Exception:
+            names_list = []
+
+    parsed_boundaries = None
+    if grade_boundaries:
+        try:
+            loaded = json.loads(grade_boundaries)
+            if isinstance(loaded, dict):
+                parsed_boundaries = loaded
+        except Exception:
+            parsed_boundaries = None
+
+    batch_id = str(uuid.uuid4())
+    queued_jobs = []
+    for idx, f in enumerate(files):
+        content = await f.read()
+        if not content:
+            continue
+        s_name = names_list[idx] if idx < len(names_list) and names_list[idx] else f"Candidate #{idx + 1}"
+        job_info = await enqueue_grading_job(
+            file_bytes=content,
+            batch_id=batch_id,
+            priority=10,
+            payload={
+                "filename": (f.filename or f"script_{idx + 1}.pdf").lower(),
+                "student_name": s_name,
+                "paper_code": paper_code,
+                "subject_code": subject_code or paper_code,
+                "paper_id": paper_id,
+                "paper_title": paper_title,
+                "candidate_number": str(1000 + idx + 1),
+                "persist": persist,
+                "grade_boundaries": parsed_boundaries,
+                "user_id": None,
+            },
+        )
+        queued_jobs.append(job_info)
+
+    if not queued_jobs:
+        raise HTTPException(status_code=400, detail="All uploaded files were empty.")
+
+    return {
+        "batch_id": batch_id,
+        "total_queued": len(queued_jobs),
+        "jobs": queued_jobs,
+    }
+
+
+@router.get("/batch/{batch_id}")
+async def get_batch_grading_status(batch_id: str):
+    """Returns progress and completed reports for a background grading batch."""
+    from src.correction.job_queue import get_batch_status
+
+    batch = await get_batch_status(batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+    return batch

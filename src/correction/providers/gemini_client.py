@@ -8,6 +8,13 @@ from typing import Any, Deque, Dict, List, Optional, Tuple, Union
 import httpx
 from src.config import settings
 from src.correction.json_utils import extract_json_object
+from src.correction.providers.health_router import (
+    filter_healthy_models,
+    is_model_available,
+    pick_gemini_api_key,
+    record_model_overload,
+    record_model_success,
+)
 
 GRADER_MODELS = [
     settings.GEMINI_GRADER_MODEL,
@@ -99,7 +106,7 @@ async def gemini_index_pages(
     prompt: str,
 ) -> Optional[Dict[int, List[int]]]:
     """Indexes PDF page thumbnails in 6-page batches using Google Gemini Vision API."""
-    api_key = getattr(settings, "GEMINI_API_KEY", "")
+    api_key = pick_gemini_api_key(getattr(settings, "GEMINI_API_KEY", ""))
     if not api_key or getattr(settings, "DISABLE_GEMINI", False):
         return None
 
@@ -123,8 +130,9 @@ async def gemini_index_pages(
             },
         }
 
-        for model in _dedupe_models(INDEXER_MODELS):
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        for model in filter_healthy_models(_dedupe_models(INDEXER_MODELS)):
+            req_key = pick_gemini_api_key(api_key)
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={req_key}"
             gen_cfg = dict(payload["generationConfig"])
             for attempt in range(1, 5):
                 try:
@@ -135,6 +143,7 @@ async def gemini_index_pages(
                         headers={"Content-Type": "application/json"},
                     )
                     if resp.status_code == 200:
+                        record_model_success(model)
                         raw_json = resp.json()
                         text = _extract_candidate_text(raw_json)
                         data = extract_json_object(text)
@@ -151,6 +160,10 @@ async def gemini_index_pages(
                         gen_cfg.pop("topK", None)
                         gen_cfg.pop("topP", None)
                         continue
+                    if resp.status_code == 503:
+                        record_model_overload(model)
+                        if not is_model_available(model):
+                            break
                     if resp.status_code in (429, 500, 502, 503) and attempt < 4:
                         await asyncio.sleep(_backoff_delay(attempt))
                         continue
@@ -194,7 +207,7 @@ async def gemini_grade_vision(
     models_override: Optional[List[str]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """Grades a single question (one or more page images) via Google Gemini Vision API."""
-    api_key = getattr(settings, "GEMINI_API_KEY", "")
+    api_key = pick_gemini_api_key(getattr(settings, "GEMINI_API_KEY", ""))
     if not api_key or getattr(settings, "DISABLE_GEMINI", False):
         return None, None
 
@@ -225,10 +238,11 @@ async def gemini_grade_vision(
     if system_prompt:
         payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
 
-    model_list = _dedupe_models(models_override or GRADER_MODELS)
+    model_list = filter_healthy_models(_dedupe_models(models_override or GRADER_MODELS))
     last_error: Optional[str] = None
     for model in model_list:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        req_key = pick_gemini_api_key(api_key)
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={req_key}"
         model_gen_config = dict(gen_config)
         if "flash-lite" in model.lower():
             model_gen_config.pop("thinkingConfig", None)
@@ -239,6 +253,7 @@ async def gemini_grade_vision(
                 await _acquire_gemini_rpm_slot()
                 resp = await client.post(url, json=model_payload, headers={"Content-Type": "application/json"})
                 if resp.status_code == 200:
+                    record_model_success(model)
                     raw_resp = resp.json()
                     text = _extract_candidate_text(raw_resp)
                     parsed = extract_json_object(text)
@@ -271,6 +286,11 @@ async def gemini_grade_vision(
                         model_gen_config.pop("seed", None)
                         model_gen_config.pop("topK", None)
                         continue
+
+                if resp.status_code == 503:
+                    record_model_overload(model)
+                    if not is_model_available(model):
+                        break
 
                 if resp.status_code in (503, 500, 502) and attempt < 4:
                     await asyncio.sleep(_backoff_delay(attempt))

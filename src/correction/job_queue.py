@@ -25,6 +25,8 @@ async def enqueue_grading_job(
     *,
     file_bytes: bytes,
     payload: Dict[str, Any],
+    batch_id: Optional[str] = None,
+    priority: int = 0,
 ) -> Dict[str, Any]:
     """Persists a new grading job into Neon Postgres and returns immediately."""
     job_id = str(uuid.uuid4())
@@ -32,14 +34,16 @@ async def enqueue_grading_job(
         await session.execute(
             text(
                 """
-                INSERT INTO grading_jobs (id, status, payload_json, file_bytes, attempts, created_at)
-                VALUES (:id, 'queued', CAST(:payload AS JSONB), :file_bytes, 0, NOW())
+                INSERT INTO grading_jobs (id, status, payload_json, file_bytes, attempts, batch_id, priority, created_at)
+                VALUES (:id, 'queued', CAST(:payload AS JSONB), :file_bytes, 0, :batch_id, :priority, NOW())
                 """
             ),
             {
                 "id": job_id,
                 "payload": json.dumps(payload),
                 "file_bytes": file_bytes,
+                "batch_id": batch_id,
+                "priority": int(priority),
             },
         )
         pos_res = await session.execute(
@@ -55,12 +59,55 @@ async def enqueue_grading_job(
 
     return {
         "job_id": job_id,
+        "batch_id": batch_id,
+        "priority": int(priority),
         "status": "queued",
         "queue_position": queue_position,
     }
 
 
-async def get_grading_job(job_id: str) -> Optional[Dict[str, Any]]:
+async def get_batch_status(batch_id: str) -> Optional[Dict[str, Any]]:
+    """Returns aggregated progress and per-job statuses for a non-realtime batch."""
+    async with async_session_factory() as session:
+        res = await session.execute(
+            text(
+                """
+                SELECT id, status, result_json, error_text, created_at, finished_at
+                FROM grading_jobs
+                WHERE batch_id = :batch_id
+                ORDER BY created_at ASC
+                """
+            ),
+            {"batch_id": batch_id},
+        )
+        rows = res.mappings().all()
+        if not rows:
+            return None
+
+        counts = {"queued": 0, "processing": 0, "completed": 0, "failed": 0}
+        jobs = []
+        for r in rows:
+            st = str(r["status"] or "queued")
+            counts[st] = counts.get(st, 0) + 1
+            jobs.append(
+                {
+                    "job_id": r["id"],
+                    "status": st,
+                    "report": r["result_json"],
+                    "error": r["error_text"],
+                    "finished_at": r["finished_at"].isoformat() if r["finished_at"] else None,
+                }
+            )
+        return {
+            "batch_id": batch_id,
+            "total": len(rows),
+            "counts": counts,
+            "done": counts["queued"] == 0 and counts["processing"] == 0,
+            "jobs": jobs,
+        }
+
+
+async def get_grading_job(job_id: str, refresh: bool = False) -> Optional[Dict[str, Any]]:
     """Fetches current status and (if completed) report payload for a grading job."""
     async with async_session_factory() as session:
         res = await session.execute(
@@ -76,7 +123,8 @@ async def get_grading_job(job_id: str) -> Optional[Dict[str, Any]]:
         )
         row = res.mappings().first()
         if not row:
-            return None
+            from src.correction.google_batch_service import get_google_batch_job
+            return await get_google_batch_job(job_id, refresh=refresh)
 
         queue_pos: Optional[int] = None
         if row["status"] == "queued":
@@ -93,6 +141,8 @@ async def get_grading_job(job_id: str) -> Optional[Dict[str, Any]]:
 
         return {
             "job_id": row["id"],
+            "is_batch": False,
+            "batch": False,
             "status": row["status"],
             "queue_position": queue_pos,
             "report": row["result_json"],
@@ -102,6 +152,29 @@ async def get_grading_job(job_id: str) -> Optional[Dict[str, Any]]:
             "started_at": row["started_at"].isoformat() if row["started_at"] else None,
             "finished_at": row["finished_at"].isoformat() if row["finished_at"] else None,
         }
+
+
+async def cancel_grading_job(job_id: str) -> Optional[Dict[str, Any]]:
+    """Cancels a queued Neon job or an active Google Batch job."""
+    async with async_session_factory() as session:
+        res = await session.execute(
+            text(
+                """
+                UPDATE grading_jobs
+                SET status = 'cancelled', finished_at = NOW()
+                WHERE id = :id AND status IN ('queued', 'processing')
+                RETURNING id, status
+                """
+            ),
+            {"id": job_id},
+        )
+        row = res.mappings().first()
+        await session.commit()
+        if row:
+            return {"job_id": row["id"], "is_batch": False, "status": "cancelled"}
+
+    from src.correction.google_batch_service import cancel_google_batch_job
+    return await cancel_google_batch_job(job_id)
 
 
 async def _claim_next_job() -> Optional[Dict[str, Any]]:
@@ -130,7 +203,7 @@ async def _claim_next_job() -> Optional[Dict[str, Any]]:
                     SELECT id
                     FROM grading_jobs
                     WHERE status = 'queued'
-                    ORDER BY created_at ASC
+                    ORDER BY priority ASC, created_at ASC
                     FOR UPDATE SKIP LOCKED
                     LIMIT 1
                 )
@@ -282,13 +355,26 @@ async def start_worker_pool() -> None:
     global _STOP_EVENT, _WORKER_TASKS
     if _WORKER_TASKS:
         return
+    try:
+        async with async_session_factory() as session:
+            await session.execute(text("ALTER TABLE grading_jobs ADD COLUMN IF NOT EXISTS batch_id VARCHAR(100);"))
+            await session.execute(text("ALTER TABLE grading_jobs ADD COLUMN IF NOT EXISTS priority INTEGER NOT NULL DEFAULT 0;"))
+            await session.execute(text("CREATE INDEX IF NOT EXISTS idx_grading_jobs_priority ON grading_jobs (status, priority, created_at);"))
+            await session.execute(text("CREATE INDEX IF NOT EXISTS idx_grading_jobs_batch ON grading_jobs (batch_id);"))
+            await session.commit()
+    except Exception as exc:
+        logger.warning(f"[JobQueue] Batch column migration note: {exc}")
+
+    from src.correction.google_batch_service import google_batch_poller_loop
+
     _STOP_EVENT = asyncio.Event()
     concurrency = max(1, int(getattr(settings, "GRADER_WORKER_CONCURRENCY", 4)))
     _WORKER_TASKS = [
         asyncio.create_task(_worker_loop(i + 1, _STOP_EVENT))
         for i in range(concurrency)
     ]
-    logger.info(f"[JobQueue] Started {concurrency} Neon Postgres grading worker(s)")
+    _WORKER_TASKS.append(asyncio.create_task(google_batch_poller_loop(_STOP_EVENT)))
+    logger.info(f"[JobQueue] Started {concurrency} Neon Postgres grading worker(s) + Google Batch poller")
 
 
 async def stop_worker_pool() -> None:
