@@ -32,14 +32,14 @@ ESCALATION_MODELS = [
 INDEXER_MODELS = [
     settings.GEMINI_INDEXER_MODEL,
     settings.GEMINI_GRADER_MODEL,
-    "gemini-3.8-flash",
     "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
 ]
 
 
 def _backoff_delay(attempt: int) -> float:
     """Exponential backoff with jitter for transient 503/429/network retries."""
-    return min(12.0, (2 ** (attempt - 1)) * 1.5 + random.uniform(0.3, 1.2))
+    return min(4.0, (1.5 ** (attempt - 1)) * 0.8 + random.uniform(0.1, 0.4))
 
 
 def _dedupe_models(models: List[str]) -> List[str]:
@@ -134,11 +134,14 @@ async def gemini_index_pages(
             },
         }
 
-        for model in filter_healthy_models(_dedupe_models(INDEXER_MODELS)):
+        idx_models = filter_healthy_models(_dedupe_models(INDEXER_MODELS))
+        for model in idx_models:
             req_key = pick_gemini_api_key(api_key)
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={req_key}"
             gen_cfg = dict(payload["generationConfig"])
-            for attempt in range(1, 5):
+            if "flash-lite" in model.lower():
+                gen_cfg.pop("thinkingConfig", None)
+            for attempt in range(1, 4):
                 try:
                     await _acquire_gemini_rpm_slot()
                     resp = await client.post(
@@ -168,13 +171,17 @@ async def gemini_index_pages(
                         record_model_overload(model)
                         if not is_model_available(model):
                             break
-                    if resp.status_code in (429, 500, 502, 503) and attempt < 4:
+                        if attempt >= 2 and model != idx_models[-1]:
+                            break
+                    if resp.status_code in (429, 500, 502, 503) and attempt < 3:
                         await asyncio.sleep(_backoff_delay(attempt))
                         continue
                     break
                 except Exception as e:
-                    print(f"[Visual Indexer fallback] Model {model} attempt {attempt}/4 failed: {type(e).__name__}: {e}")
-                    if attempt < 4:
+                    print(f"[Visual Indexer fallback] Model {model} attempt {attempt}/3 failed: {type(e).__name__}: {e}")
+                    if attempt >= 2 and model != idx_models[-1]:
+                        break
+                    if attempt < 3:
                         await asyncio.sleep(_backoff_delay(attempt))
                         continue
                     break
@@ -313,6 +320,8 @@ async def gemini_grade_vision(
             except (httpx.TimeoutException, httpx.NetworkError) as e:
                 last_error = str(e)
                 print(f"[Gemini retry] Model {model} attempt {attempt}/4 connection issue: {e}.")
+                if attempt >= 2 and model != model_list[-1]:
+                    break
                 if attempt < 4:
                     await asyncio.sleep(_backoff_delay(attempt))
                     continue

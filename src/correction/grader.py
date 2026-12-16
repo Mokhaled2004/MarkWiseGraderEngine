@@ -146,7 +146,7 @@ async def index_pdf_pages_visually(
         else (gemini_index_pages, nvidia_index_pages, openrouter_index_pages, groq_index_pages)
     )
 
-    async with httpx.AsyncClient(timeout=90.0) as client:
+    async with httpx.AsyncClient(timeout=35.0) as client:
         for indexer in indexers:
             q_to_pages = await indexer(client, thumbs, prompt)
             if q_to_pages is not None:
