@@ -249,6 +249,10 @@ async def grade_submission_pipeline(
     grade_boundaries: Optional[Dict[str, Any]] = None,
     current_user: Optional[User],
     db: AsyncSession,
+    checkpoint_questions: Optional[Dict[str, Dict[str, Any]]] = None,
+    cached_page_map: Optional[Dict[int, List[int]]] = None,
+    on_question_done: Optional[Any] = None,
+    defer_on_partial: bool = False,
 ) -> Dict[str, Any]:
     """Runs page slicing/indexing, concurrent AI grading, DB persistence, and disk export."""
     t_paper_start = time.perf_counter()
@@ -288,23 +292,27 @@ async def grade_submission_pipeline(
     page_map: Dict[int, List[int]] = {}
 
     if pdf_doc:
-        doc_len = len(pdf_doc)
-        print(f"[MarkWise Slicer] Received PDF with {doc_len} pages for paper '{paper_label}' ({len(questions_to_grade)} questions). Running AI Visual Indexer...")
-        page_map = await index_pdf_pages_visually(pdf_doc, subject_code=paper_code)
-        # Fill any unclaimed continuation pages between consecutive questions (e.g. "Question N continued")
-        claimed = {p for ps in page_map.values() for p in ps}
-        ordered_qs = sorted(
-            ((q, min(ps)) for q, ps in page_map.items() if ps),
-            key=lambda item: item[1],
-        )
-        for idx_q, (q_num, start_p) in enumerate(ordered_qs):
-            next_start = ordered_qs[idx_q + 1][1] if idx_q + 1 < len(ordered_qs) else doc_len + 1
-            for p_gap in range(start_p + 1, next_start):
-                if p_gap not in claimed:
-                    page_map[q_num].append(p_gap)
-                    claimed.add(p_gap)
-            page_map[q_num] = sorted(set(page_map[q_num]))
-        print(f"[MarkWise Slicer] AI Visual Indexer mapped questions: {page_map}")
+        if cached_page_map:
+            page_map = {int(k): [int(p) for p in v] for k, v in cached_page_map.items()}
+            print(f"[MarkWise Slicer] Reusing checkpointed page_map for '{paper_label}': {page_map}")
+        else:
+            doc_len = len(pdf_doc)
+            print(f"[MarkWise Slicer] Received PDF with {doc_len} pages for paper '{paper_label}' ({len(questions_to_grade)} questions). Running AI Visual Indexer...")
+            page_map = await index_pdf_pages_visually(pdf_doc, subject_code=paper_code)
+            # Fill any unclaimed continuation pages between consecutive questions (e.g. "Question N continued")
+            claimed = {p for ps in page_map.values() for p in ps}
+            ordered_qs = sorted(
+                ((q, min(ps)) for q, ps in page_map.items() if ps),
+                key=lambda item: item[1],
+            )
+            for idx_q, (q_num, start_p) in enumerate(ordered_qs):
+                next_start = ordered_qs[idx_q + 1][1] if idx_q + 1 < len(ordered_qs) else doc_len + 1
+                for p_gap in range(start_p + 1, next_start):
+                    if p_gap not in claimed:
+                        page_map[q_num].append(p_gap)
+                        claimed.add(p_gap)
+                page_map[q_num] = sorted(set(page_map[q_num]))
+            print(f"[MarkWise Slicer] AI Visual Indexer mapped questions: {page_map}")
 
     t_ink_start = time.perf_counter()
     pdf_lock = asyncio.Lock()
@@ -322,6 +330,12 @@ async def grade_submission_pipeline(
         q_num = q_info.get("question_number", q_idx + 1)
         q_max = q_info.get("total_marks", 0)
         chapter_title = q_info.get("chapter_title", "General")
+
+        if checkpoint_questions and str(q_num) in checkpoint_questions:
+            prev_q = checkpoint_questions[str(q_num)]
+            if isinstance(prev_q, dict) and not prev_q.get("is_failed"):
+                print(f"[Checkpoint] Q{q_num} already graded — skipping.")
+                return prev_q
 
         q_img = None
         blank_parts: List[str] = []
@@ -371,7 +385,7 @@ async def grade_submission_pipeline(
             parts_out = eval_result.get("parts_grading") or []
             if official_parts_list and len(parts_out) == 0:
                 raise RuntimeError(f"Empty parts_grading returned for Question {q_num} (expected {len(official_parts_list)} parts).")
-            return {
+            q_result = {
                 "question_number": q_num,
                 "chapter_title": chapter_title,
                 "total_marks": q_max,
@@ -387,6 +401,12 @@ async def grade_submission_pipeline(
                 "pipeline": eval_result.get("_pipeline", {}),
                 "token_usage": t_usage,
             }
+            if on_question_done is not None:
+                try:
+                    await on_question_done(q_num, q_result, page_map)
+                except Exception as cb_err:
+                    print(f"[Checkpoint] Callback note for Q{q_num}: {cb_err}")
+            return q_result
         except Exception as e:
             err_summary = f"{type(e).__name__}: {str(e)[:180]}"
             print(f"[Grader Error] Question {q_num} failed all retries: {err_summary}")
@@ -418,6 +438,19 @@ async def grade_submission_pipeline(
     ai_grading_s = round(time.perf_counter() - t_ai_start, 2)
     total_paper_s = round(time.perf_counter() - t_paper_start, 2)
     print(f"[Timer] Paper '{paper_label}' graded in {total_paper_s}s (ink_filter={ink_filter_s}s, ai_grading={ai_grading_s}s)")
+
+    still_failed = [q.get("question_number") for q in graded_questions if q.get("is_failed")]
+    if defer_on_partial and still_failed:
+        return {
+            "_deferred": True,
+            "partial_questions": {
+                str(q.get("question_number")): q
+                for q in graded_questions
+                if not q.get("is_failed")
+            },
+            "page_map": {str(k): v for k, v in page_map.items()},
+            "failed_questions": still_failed,
+        }
 
     from src.correction.rubric_auditor import validate_paper_totals
     totals = validate_paper_totals(graded_questions)

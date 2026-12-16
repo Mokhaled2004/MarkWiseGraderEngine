@@ -330,3 +330,33 @@ async def gemini_grade_vision(
                 last_error = str(e)
                 break
     return None, last_error
+
+
+async def smoke_test_gemini_model(models: Optional[List[str]] = None) -> bool:
+    """
+    Lightweight 1-token smoke test before resuming deferred grading jobs.
+    Returns True if at least one strong Gemini model responds HTTP 200.
+    """
+    api_key = pick_gemini_api_key(getattr(settings, "GEMINI_API_KEY", ""))
+    if not api_key or getattr(settings, "DISABLE_GEMINI", False):
+        return False
+
+    candidates = _dedupe_models(models or [settings.GEMINI_GRADER_MODEL, "gemini-3.8-flash"])
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        for model in candidates:
+            req_key = pick_gemini_api_key(api_key)
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={req_key}"
+            body = {
+                "contents": [{"parts": [{"text": "Reply with OK"}]}],
+                "generationConfig": {"temperature": 0.0, "maxOutputTokens": 4},
+            }
+            try:
+                resp = await client.post(url, json=body, headers={"Content-Type": "application/json"})
+                if resp.status_code == 200:
+                    record_model_success(model)
+                    return True
+                if resp.status_code == 503:
+                    record_model_overload(model)
+            except Exception:
+                continue
+    return False
