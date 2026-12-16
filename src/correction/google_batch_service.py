@@ -373,7 +373,7 @@ async def _process_google_batch_row(row: Dict[str, Any]) -> None:
     grade_info = calculate_grade(
         total_awarded,
         total_available,
-        grade_boundaries=payload.get("grade_boundaries"),
+        boundaries=payload.get("grade_boundaries"),
     )
 
     report = {

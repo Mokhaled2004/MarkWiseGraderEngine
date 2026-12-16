@@ -19,17 +19,20 @@ from src.correction.providers.health_router import (
 GRADER_MODELS = [
     settings.GEMINI_GRADER_MODEL,
     "gemini-3-flash-preview",
+    "gemini-2.5-flash",
 ]
 
 ESCALATION_MODELS = [
     settings.GEMINI_ESCALATION_MODEL,
     settings.GEMINI_GRADER_MODEL,
+    "gemini-2.5-flash",
 ]
 
 INDEXER_MODELS = [
     settings.GEMINI_INDEXER_MODEL,
     settings.GEMINI_GRADER_MODEL,
     settings.GEMINI_ESCALATION_MODEL,
+    "gemini-2.5-flash",
 ]
 
 
@@ -290,6 +293,9 @@ async def gemini_grade_vision(
                 if resp.status_code == 503:
                     record_model_overload(model)
                     if not is_model_available(model):
+                        break
+                    # Fast-failover to fallback model after 2x 503 instead of burning 4 slow retries
+                    if attempt >= 2 and model != model_list[-1]:
                         break
 
                 if resp.status_code in (503, 500, 502) and attempt < 4:
