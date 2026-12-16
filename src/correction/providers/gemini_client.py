@@ -18,21 +18,22 @@ from src.correction.providers.health_router import (
 
 GRADER_MODELS = [
     settings.GEMINI_GRADER_MODEL,
+    "gemini-3.5-flash",
     "gemini-3-flash-preview",
-    "gemini-2.5-flash",
+    "gemini-3.1-flash-lite",
 ]
 
 ESCALATION_MODELS = [
     settings.GEMINI_ESCALATION_MODEL,
     settings.GEMINI_GRADER_MODEL,
-    "gemini-2.5-flash",
+    "gemini-3.5-flash",
 ]
 
 INDEXER_MODELS = [
     settings.GEMINI_INDEXER_MODEL,
     settings.GEMINI_GRADER_MODEL,
-    settings.GEMINI_ESCALATION_MODEL,
-    "gemini-2.5-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash",
 ]
 
 
