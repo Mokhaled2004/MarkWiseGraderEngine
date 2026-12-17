@@ -2,7 +2,7 @@ import json
 import re
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -127,7 +127,7 @@ async def load_db_questions_for_subject(subject_code: str, db: AsyncSession) -> 
         stmt = (
             select(Question)
             .join(ExamPaper, Question.paper_id == ExamPaper.id)
-            .where(ExamPaper.subject_code.ilike(sub))
+            .where(or_(ExamPaper.subject_code.ilike(sub), ExamPaper.unit_code.ilike(sub)))
             .options(
                 selectinload(Question.paper),
                 selectinload(Question.parts).selectinload(QuestionPart.mark_scheme_item)

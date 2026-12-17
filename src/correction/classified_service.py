@@ -16,6 +16,8 @@ from src.correction.classified_matcher import (
 )
 from src.config import settings
 from src.correction.grader import (
+    GRADER_MODELS,
+    INDEXER_MODELS,
     audit_and_enforce_rubric,
     build_marking_prompt,
     call_vision_async,
@@ -171,7 +173,11 @@ async def match_and_grade_classified(
         if not best_cand:
             try:
                 fingerprint = await call_vision_async(
-                    image_bytes=img_bytes, prompt=FINGERPRINT_PROMPT, mime_type="image/jpeg"
+                    img_bytes,
+                    FINGERPRINT_PROMPT,
+                    mime_type="image/jpeg",
+                    enable_thinking=False,
+                    models_override=INDEXER_MODELS,
                 )
             except Exception as e:
                 processed_questions.append(
@@ -235,9 +241,12 @@ async def match_and_grade_classified(
 
         try:
             raw_grade_result = await call_vision_async(
-                image_bytes=img_bytes,
-                prompt=build_marking_prompt(grading_payload),
+                img_bytes,
+                build_marking_prompt(grading_payload),
                 mime_type="image/jpeg",
+                enable_thinking=True,
+                thinking_budget=settings.GEMINI_THINKING_BUDGET,
+                models_override=GRADER_MODELS,
             )
             final_grading = audit_and_enforce_rubric(raw_grade_result, grading_payload)
             processed_questions.append(
