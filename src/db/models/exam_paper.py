@@ -14,7 +14,8 @@ class ExamPaper(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     board: Mapped[str] = mapped_column(String(50), default="Cambridge", nullable=False)
     qualification: Mapped[str] = mapped_column(String(50), default="IGCSE", nullable=False)
-    subject_code: Mapped[str] = mapped_column(String(10), nullable=False)   # e.g. "0580"
+    subject_code: Mapped[str] = mapped_column(String(10), nullable=False)   # e.g. "YMA01"
+    unit_code: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)  # e.g. "WST01", "WMA13", "WMA14"
     subject_title: Mapped[str] = mapped_column(String(100), default="Mathematics", nullable=False)
     paper_number: Mapped[int] = mapped_column(Integer, nullable=False)      # e.g. 4
     session: Mapped[str] = mapped_column(String(10), nullable=False)        # e.g. "s23"
