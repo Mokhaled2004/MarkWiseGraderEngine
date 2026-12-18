@@ -22,7 +22,25 @@ _KNOWN_UNIT_FOLDERS: Dict[str, str] = {
     "S1": "IAL_Mathematics_YMA01/WST01_S1",
     "WMA13": "IAL_Mathematics_YMA01/WMA13_P3",
     "P3": "IAL_Mathematics_YMA01/WMA13_P3",
+    "WMA14": "IAL_Mathematics_YMA01/WMA14_P4",
     "YMA01": "IAL_Mathematics_YMA01/WST01_S1",
+}
+
+_SUBJECT_UNIT_FOLDERS: Dict[Tuple[str, str], str] = {
+    ("0620", "P2"): "IGCSE_Chemistry_0620/P2",
+    ("0620", "2"): "IGCSE_Chemistry_0620/P2",
+    ("0620", "P4"): "IGCSE_Chemistry_0620/P4",
+    ("0620", "4"): "IGCSE_Chemistry_0620/P4",
+    ("0620", "P6"): "IGCSE_Chemistry_0620/P6",
+    ("0620", "6"): "IGCSE_Chemistry_0620/P6",
+    ("0971", "P2"): "IGCSE_Chemistry_0620/P2",
+    ("0971", "2"): "IGCSE_Chemistry_0620/P2",
+    ("0971", "P4"): "IGCSE_Chemistry_0620/P4",
+    ("0971", "4"): "IGCSE_Chemistry_0620/P4",
+    ("0971", "P6"): "IGCSE_Chemistry_0620/P6",
+    ("0971", "6"): "IGCSE_Chemistry_0620/P6",
+    ("YMA01", "P4"): "IAL_Mathematics_YMA01/WMA14_P4",
+    ("YMA01", "WMA14"): "IAL_Mathematics_YMA01/WMA14_P4",
 }
 
 
@@ -38,6 +56,18 @@ class SubjectAssets:
 
 def _candidate_folders(subject_code: str, unit_code: str) -> List[str]:
     candidates: List[str] = []
+    sub_clean = (subject_code or "").upper().strip()
+    unit_clean = (unit_code or "").upper().strip()
+    if (sub_clean, unit_clean) in _SUBJECT_UNIT_FOLDERS:
+        candidates.append(_SUBJECT_UNIT_FOLDERS[(sub_clean, unit_clean)])
+    if sub_clean in ("0620", "0971"):
+        for chem_folder in (
+            "IGCSE_Chemistry_0620/P4",
+            "IGCSE_Chemistry_0620/P2",
+            "IGCSE_Chemistry_0620/P6",
+        ):
+            if chem_folder not in candidates:
+                candidates.append(chem_folder)
     for code in (unit_code, subject_code):
         clean = (code or "").upper().strip()
         if not clean:

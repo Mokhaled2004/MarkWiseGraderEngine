@@ -31,7 +31,8 @@ Only set detected_question to null on cover/instruction/data-sheet pages or comp
         part_labels = [p["part_label"] for p in parts]
 
         return f"""You are a precise {self.subject_family.title()} Handwriting Transcriber reading Question #{q_num}.
-Copy ONLY the student's actual handwritten ink (equations, chemical formulas, units, prose explanations, or diagram labels). Never solve the question yourself.
+Copy ONLY the student's actual handwritten ink (selected MCQ letter/circle/tick, equations, chemical formulas, units, prose explanations, or diagram labels). Never solve the question yourself.
+Use the exact `part_label` string from PARTS (including "" when part_label is empty).
 
 QUESTION STEM:
 {stem}
@@ -44,8 +45,8 @@ OUTPUT STRICT JSON ONLY:
   "question_number": {q_num},
   "parts_transcription": [
     {{
-      "part_label": "(a)",
-      "final_answer": "exact final answer or 'Not attempted'",
+      "part_label": {json.dumps(part_labels[0] if part_labels else "(a)")},
+      "final_answer": "exact final answer (or selected option letter A-D for MCQ) or 'Not attempted'",
       "working_lines": ["Line 1: ...", "Line 2: ..."]
     }}
   ]
@@ -72,6 +73,7 @@ OUTPUT STRICT JSON ONLY:
                 "part_label": p["part_label"],
                 "marks_available": p["marks"],
                 "command_word": p.get("command_word", ""),
+                "answer_type": p.get("answer_type", ""),
                 "text_md": p["text_md"],
                 "target_answer": p.get("target_answer", ""),
                 "accepted_forms": p.get("accepted_forms", []),
@@ -85,7 +87,8 @@ OUTPUT STRICT JSON ONLY:
 
         sys_prompt = f"""You are a Senior {self.subject_family.title()} Examiner grading Question #{q_num} ({q_total} marks, {chapter}).
 Grade ONLY the candidate attempt inside <student_submission> against <mark_scheme>.
-Follow OWTTE (or words to that effect), ORA (or reverse argument), reject/ignore lists, units, significant figures, and ECF rules strictly.
+Follow OWTTE (or words to that effect), ORA (or reverse argument), reject/ignore lists, units, significant figures, list rules, no-contradiction (CON), and ECF rules strictly.
+For MCQ parts (`answer_type: "mcq"`), check the candidate's single final selected option (A, B, C, or D — circled, ticked, shaded, or written) against `target_answer` and ignore rough working.
 
 REQUIRED PART LABELS (IN EXACT ORDER): {json.dumps(part_labels)}
 
@@ -97,7 +100,33 @@ REQUIRED PART LABELS (IN EXACT ORDER): {json.dumps(part_labels)}
 {rules_block}
 </subject_rules>
 {custom_prompt}
-OUTPUT STRICT JSON matching parts_grading (mark_points_awarded, examiner_feedback, working_summary, student_answer_detected), question_feedback, strengths, and common_pitfalls_observed."""
+OUTPUT STRICT JSON ONLY matching this structure:
+{{
+  "question_number": {q_num},
+  "student_marks_awarded": 0,
+  "total_marks_available": {q_total},
+  "parts_grading": [
+    {{
+      "part_label": {json.dumps(part_labels[0] if part_labels else "(a)")},
+      "marks_available": 1,
+      "marks_awarded": 0,
+      "student_answer_detected": "exact answer or 'Not attempted'",
+      "working_summary": "concise summary of student work",
+      "examiner_feedback": "clear mark-scheme justification",
+      "mark_points_awarded": [
+        {{
+          "code": "B1",
+          "awarded": true,
+          "reason": "exact reason against mark scheme",
+          "evidence_quote": "verbatim quote from student_submission or visual observation"
+        }}
+      ]
+    }}
+  ],
+  "question_feedback": "1-2 sentence overall summary",
+  "strengths": ["..."],
+  "common_pitfalls_observed": ["..."]
+}}"""
 
         user_prompt = (
             f"<question_stem>\n{stem}\n</question_stem>\n\n"
