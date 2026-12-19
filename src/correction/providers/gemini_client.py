@@ -1,4 +1,5 @@
 import asyncio
+from src.core.usage_logger import schedule_usage_log
 import base64
 import json
 import random
@@ -151,6 +152,7 @@ async def gemini_index_pages(
                     if resp.status_code == 200:
                         record_model_success(model)
                         raw_json = resp.json()
+                        schedule_usage_log(model, raw_json.get("usageMetadata") or {}, call_type="visual_indexer")
                         text = _extract_candidate_text(raw_json)
                         data = extract_json_object(text)
                         chunk_map: Dict[int, List[int]] = {q: [] for q in range(1, 12)}
@@ -268,6 +270,7 @@ async def gemini_grade_vision(
                     text = _extract_candidate_text(raw_resp)
                     parsed = extract_json_object(text)
                     u_meta = raw_resp.get("usageMetadata") or {}
+                    schedule_usage_log(model, u_meta, call_type="vision")
                     parsed["_token_usage"] = {
                         "prompt_tokens": int(u_meta.get("promptTokenCount", 0) or 0),
                         "completion_tokens": int(u_meta.get("candidatesTokenCount", 0) or 0),

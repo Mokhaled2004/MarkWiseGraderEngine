@@ -502,8 +502,20 @@ async def grade_submission_pipeline(
     sum_total_tokens = sum((q.get("token_usage") or {}).get("total_tokens", 0) for q in graded_questions) or (
         sum_prompt_tokens + sum_completion_tokens
     )
+    from src.core.usage_logger import estimate_gemini_cost_usd
     models_used = list({(q.get("token_usage") or {}).get("model") for q in graded_questions if (q.get("token_usage") or {}).get("model")})
-    est_cost_usd = round((sum_prompt_tokens / 1_000_000) * 0.25 + (sum_completion_tokens / 1_000_000) * 1.50, 6)
+    est_cost_usd = round(
+        sum(
+            estimate_gemini_cost_usd(
+                str((q.get("token_usage") or {}).get("model") or "gemini-3-flash-preview"),
+                int((q.get("token_usage") or {}).get("prompt_tokens", 0) or 0),
+                int((q.get("token_usage") or {}).get("completion_tokens", 0) or 0),
+                int((q.get("token_usage") or {}).get("thoughts_tokens", 0) or 0),
+            )
+            for q in graded_questions
+        ),
+        6,
+    )
 
     if current_user:
         current_user.credits = max(0, current_user.credits - 1)

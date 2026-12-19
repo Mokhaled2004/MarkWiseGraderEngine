@@ -45,6 +45,8 @@ POSTGRES_MIGRATIONS = [
     "CREATE INDEX IF NOT EXISTS ix_student_submissions_user_created ON student_submissions(user_id, created_at DESC);",
     "CREATE INDEX IF NOT EXISTS ix_student_submissions_paper_id ON student_submissions(paper_id);",
     "CREATE INDEX IF NOT EXISTS ix_mistake_resolutions_user_id ON mistake_resolutions(user_id);",
+    "CREATE TABLE IF NOT EXISTS ai_usage_logs (id SERIAL PRIMARY KEY, model VARCHAR(80) NOT NULL, call_type VARCHAR(50) NOT NULL DEFAULT 'vision', prompt_tokens INTEGER NOT NULL DEFAULT 0, completion_tokens INTEGER NOT NULL DEFAULT 0, thoughts_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0, cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0, is_batch BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMP WITHOUT TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL);",
+    "CREATE INDEX IF NOT EXISTS ix_ai_usage_logs_created ON ai_usage_logs(created_at DESC);",
 ]
 
 async def apply_migrations(conn):
