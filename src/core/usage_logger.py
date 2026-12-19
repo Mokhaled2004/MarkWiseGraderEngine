@@ -4,7 +4,7 @@ from typing import Tuple
 
 from sqlalchemy import text
 
-from src.db.connection import AsyncSessionLocal
+from src.db.connection import async_session_factory
 
 
 def get_gemini_rates_per_1m(model: str) -> Tuple[float, float]:
@@ -45,7 +45,7 @@ async def _insert_usage_row(
     is_batch: bool,
 ) -> None:
     try:
-        async with AsyncSessionLocal() as session:
+        async with async_session_factory() as session:
             await session.execute(
                 text(
                     """
