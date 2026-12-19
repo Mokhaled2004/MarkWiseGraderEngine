@@ -8,10 +8,12 @@ import asyncio
 import base64
 import json
 import logging
+import os
 import uuid
 from typing import Any, Dict, List, Optional
 
 import fitz
+import httpx
 from sqlalchemy import text
 
 from src.db.connection import async_session_factory
@@ -311,6 +313,35 @@ async def cancel_google_batch_job(job_id: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+async def _notify_platform_batch_sync(job_id: str) -> None:
+    """Best-effort webhook so MarkWisePlatform updates student_submissions & notifies the teacher immediately."""
+    platform_url = (
+        os.getenv("PLATFORM_URL")
+        or os.getenv("MARKWISE_PLATFORM_URL")
+        or os.getenv("FRONTEND_URL")
+        or ""
+    ).strip().rstrip("/")
+    if not platform_url:
+        return
+
+    headers: Dict[str, str] = {"Content-Type": "application/json"}
+    secret = (os.getenv("BATCH_WEBHOOK_SECRET") or "").strip()
+    if secret:
+        headers["x-webhook-secret"] = secret
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            res = await client.post(
+                f"{platform_url}/api/grading/batch-sync",
+                json={"batch_job_id": job_id},
+                headers=headers,
+            )
+            if res.status_code >= 400:
+                logger.warning(f"[GoogleBatch] Platform webhook returned HTTP {res.status_code} for {job_id}")
+    except Exception as exc:
+        logger.warning(f"[GoogleBatch] Platform webhook error for {job_id}: {exc}")
+
+
 async def _process_google_batch_row(row: Dict[str, Any]) -> None:
     job_id = str(row["id"])
     batch_name = str(row["google_batch_name"])
@@ -331,6 +362,7 @@ async def _process_google_batch_row(row: Dict[str, Any]) -> None:
                 {"id": job_id, "st": new_status, "err": err_msg[:1500]},
             )
             await session.commit()
+        await _notify_platform_batch_sync(job_id)
         return
 
     contexts = row["question_contexts_json"] or {}
@@ -406,6 +438,7 @@ async def _process_google_batch_row(row: Dict[str, Any]) -> None:
             {"id": job_id, "res": json.dumps(report)},
         )
         await session.commit()
+    await _notify_platform_batch_sync(job_id)
 
 
 async def google_batch_poller_loop(stop_event: asyncio.Event) -> None:
